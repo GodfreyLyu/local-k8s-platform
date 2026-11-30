@@ -92,10 +92,12 @@ class SummaryTests(unittest.TestCase):
                 "unmanaged": {"namespaces": ["scratch"], "objects": []},
             },
             "effects": "All data on the profile is lost.",
+            "confirmation": {"profile": "atlas-dev", "unmanaged_data_acceptance_required": True},
             "blockers": [],
             "requires_execute": True,
         }
-        options = args("delete", workspace_files="purge", include_unmanaged=True)
+        # The plan ran without a config file or profile; the next command adds both confirmations.
+        options = args("delete", workspace_files="purge", config=None)
         result = summary.summarize(options, report)
         deleted = [entry["item"] for entry in result["delete"]]
         self.assertEqual(deleted, [
@@ -107,8 +109,17 @@ class SummaryTests(unittest.TestCase):
             "workspace files written by this skill",
         ])
         self.assertEqual(result["add"], [])
-        self.assertIn("--workspace-files purge --include-unmanaged --plan-id", result["next"])
+        self.assertIn(
+            "--workspace /private/ws delete --workspace-files purge --profile atlas-dev "
+            "--include-unmanaged --plan-id",
+            result["next"],
+        )
+        self.assertNotIn("--config", result["next"])
         self.assertTrue(result["next"].endswith("--execute  (needs your authorization)"))
+        self.assertIn("the name alone does not accept it", " ".join(result["notes"]))
+        report["confirmation"]["unmanaged_data_acceptance_required"] = False
+        result = summary.summarize(options, report)
+        self.assertNotIn("--include-unmanaged", result["next"])
 
     # Inputs: none. Outputs: assertions. Purpose: an overwrite plan shows drift, the deleted profile,
     # the archived workspace and the replacement. Dependencies: summarize.

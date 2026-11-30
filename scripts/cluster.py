@@ -559,13 +559,17 @@ def _overwrite_snapshot(config, workspace, *, confirm_legacy_vm_removal=False):
         snapshot["blockers"] = [f"Cannot verify Minikube machine evidence for overwrite: {error}"]
         return snapshot
     snapshot["machine_evidence"] = machine_evidence
-    if not machine_evidence.get("pids"):
-        # Same rule as delete: without independent exit evidence the replacement could start
-        # beside machines that never stopped.
+    if (
+        machine_evidence.get("driver") not in delete_safety.CONFIRMED_OVERWRITE_DRIVERS
+        or not delete_safety.confirmable(machine_evidence)
+    ):
+        # Without verified exit evidence the replacement could start beside machines that never
+        # stopped. Overwrite also starts a new profile, so it keeps the narrower live-tested set.
         snapshot["blockers"] = [
-            f"Driver {machine_evidence.get('driver')} has no independent check that its machines "
-            "exited after `minikube delete`, so this skill cannot overwrite the profile. Supported "
-            f"drivers: {', '.join(sorted(delete_safety.CONFIRMED_DELETE_DRIVERS))}. Before any manual "
+            f"Driver {machine_evidence.get('driver')} has no verified overwrite path that confirms its "
+            "machines exited after `minikube delete`, so this skill cannot overwrite the profile. "
+            f"Supported drivers: {', '.join(sorted(delete_safety.CONFIRMED_OVERWRITE_DRIVERS))}. "
+            "Use `delete` to remove the profile, then plan a new cluster. Before any manual "
             f"recreation, verify profile {name} in Minikube home {home} against kubeconfig "
             f"{snapshot['kubeconfig']} and review the data loss."
         ]
@@ -630,7 +634,7 @@ def _reviewed_home(snapshot):
 # Purpose: bind deletion dispatch to the same live PIDs after persisting the attempt marker.
 def _record_delete_dispatch(snapshot, home, consumed, record):
     evidence = snapshot.get("machine_evidence")
-    if not (evidence or {}).get("pids"):
+    if not delete_safety.confirmable(evidence):
         raise RuntimeError("This driver's machine exit cannot be confirmed; minikube delete was not run.")
     record["deletion"] = "uncertain"
     write_json(consumed, record)
@@ -1051,10 +1055,10 @@ def _vm_removal_history(workspace, covered=()):
             if group == "cluster" and evidence is None:
                 legacy[path.name] = runtime._digest(record)
                 continue
-            pids = (evidence or {}).get("pids")
-            if isinstance(pids, list) and pids:
-                remaining = [pid for pid in pids if pid not in covered]
-                if not remaining or delete_safety.machines_removed({"pids": remaining}):
+            if delete_safety.confirmable(evidence):
+                # Machines the proposed delete identifies itself are checked by that delete.
+                remaining = delete_safety.without(evidence, covered)
+                if not delete_safety.evidence_ids(remaining) or delete_safety.machines_removed(remaining):
                     continue
             unconfirmed = True
     return legacy, unconfirmed
@@ -1063,7 +1067,7 @@ def _vm_removal_history(workspace, covered=()):
 # Inputs: workspace, proposed action snapshot and legacy acknowledgment. Outputs: safe blockers.
 # Purpose: bind independently checked legacy attempts to an absent-profile recovery plan.
 def _review_vm_history(workspace, snapshot, confirm_legacy_vm_removal):
-    covered = (snapshot.get("machine_evidence") or {}).get("pids") or ()
+    covered = delete_safety.evidence_ids(snapshot.get("machine_evidence"))
     legacy, unconfirmed = _vm_removal_history(workspace, covered)
     blockers = []
     if unconfirmed:
@@ -1098,15 +1102,36 @@ def _require_vm_history(workspace, snapshot, record):
         )
 
 
-# Inputs: configuration, workspace, file mode, unmanaged-data acceptance, and optional reviewed ID.
+# Inputs: workspace and its creation report. Outputs: (Minikube home argument, source label).
+# Purpose: use the home recorded at creation, keeping a reviewed alias when one still resolves to it,
+# so deletion never follows an unrelated ambient MINIKUBE_HOME. Dependencies: private plan records.
+def _delete_home(workspace, creation):
+    recorded = creation.get("minikube_home")
+    if not recorded:
+        # _home_blocker reports the missing record; the ambient home is only displayed.
+        return _minikube_home(), "environment"
+    candidates = [(_minikube_home(), "environment")]
+    plan_id = creation.get("plan_id")
+    if isinstance(plan_id, str) and re.fullmatch(r"[0-9a-f]{64}", plan_id):
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            plan = read_json(workspace / "plans" / "cluster" / f"{plan_id}.json")
+            candidates.append((Path(plan["snapshot"]["home_argument"]), "creation-plan"))
+    for home, source in candidates:
+        with suppress(OSError, RuntimeError):
+            if str(home.resolve()) == recorded:
+                return home, source
+    return Path(recorded), "creation-report"
+
+
+# Inputs: configuration, workspace, file mode, and optional reviewed ID.
 # Outputs: delete evidence with action delete, already-absent, or none.
 # Purpose: delete only a verified profile this workspace created. Dependencies: _snapshot, _verified_identity.
-def _delete_snapshot(
-    config, workspace, files, include_unmanaged, *, plan_id=None, confirm_legacy_vm_removal=False
-):
-    snapshot = _snapshot(config)
+def _delete_snapshot(config, workspace, files, *, plan_id=None, confirm_legacy_vm_removal=False):
     name = config["cluster"]["name"]
     creation, deleted = _workspace_creation(config, workspace)
+    home_argument, home_source = _delete_home(workspace, creation)
+    snapshot = _snapshot(config, home=home_argument)
+    snapshot["minikube_home_source"] = home_source
     # The start command and its collision blockers describe a new profile, not this deletion.
     del snapshot["command"]
     entries = _workspace_entries(workspace)
@@ -1163,16 +1188,26 @@ def _delete_snapshot(
             blockers.append("Other kubeconfig contexts use profile entries: " + ", ".join(shared))
             return snapshot
         # Check the driver first: without independent exit evidence, a delete can never be confirmed.
+        # The profile record names the driver; the check path follows it, not the configuration.
         initial_machine_evidence = delete_safety.machine_evidence(home, name)
-        if not initial_machine_evidence.get("pids"):
+        driver = initial_machine_evidence.get("driver")
+        if not delete_safety.confirmable(initial_machine_evidence):
             snapshot["machine_evidence"] = initial_machine_evidence
             blockers.append(
-                f"Driver {initial_machine_evidence.get('driver')} has no independent check that its machines "
+                f"Driver {driver} has no independent check that its machines "
                 "exited after `minikube delete`, so this skill cannot confirm a deletion. Supported "
                 f"drivers: {', '.join(sorted(delete_safety.CONFIRMED_DELETE_DRIVERS))}. "
                 "Profile identity and data loss remain unverified. Before any manual deletion, "
                 f"verify profile {name} in Minikube home {home} against kubeconfig {kubeconfig}, "
                 "and review the data loss."
+            )
+            return snapshot
+        if driver != config["cluster"]["create"]["driver"]:
+            snapshot["machine_evidence"] = initial_machine_evidence
+            blockers.append(
+                f"Profile {name} records driver {driver}, but this workspace created it with driver "
+                f"{config['cluster']['create']['driver']}; it is not the profile this workspace "
+                "created and is never deleted here."
             )
             return snapshot
         observed = _verified_identity(config, snapshot)
@@ -1189,7 +1224,8 @@ def _delete_snapshot(
             )
             return snapshot
         data_loss = delete_safety.data_loss(config, workspace)
-        # Inventory can outlast a VM restart; bind the review to the live PIDs at its end.
+        # Inventory can outlast a VM restart or container replacement; bind the review to the
+        # native identifiers at its end.
         machine_evidence = delete_safety.machine_evidence(home, name)
         if machine_evidence != initial_machine_evidence:
             blockers.append(
@@ -1205,12 +1241,8 @@ def _delete_snapshot(
             "and prepare a new plan; an unverified profile is never deleted."
         )
         return snapshot
-    unmanaged = data_loss["unmanaged"]
-    if not include_unmanaged and any(unmanaged.values()):
-        blockers.append(
-            "The cluster holds unmanaged data listed in data_loss. Prepare a new plan with "
-            "--include-unmanaged to accept its loss."
-        )
+    # Unmanaged data does not block the plan itself: the same confirmation that names the profile
+    # must accept it explicitly, and execution refuses without that acceptance.
     snapshot.update(
         action="delete",
         data_loss=data_loss,
@@ -1246,10 +1278,11 @@ def _purge_workspace(workspace, reviewed, plan_id):
     return removed
 
 
-# Inputs: configuration, workspace, reviewed delete record, and the CLI's configure function.
-# Outputs: deletion report. Purpose: delete once, confirm no records remain, then keep, archive, or purge.
+# Inputs: configuration, workspace, reviewed delete record, the CLI's configure function, and the
+# user's recorded confirmation. Outputs: deletion report.
+# Purpose: delete once, confirm no records remain, then keep, archive, or purge.
 # Dependencies: minikube, kubectl; materialize is passed in to avoid an import cycle.
-def _execute_delete(config, workspace, review, materialize):
+def _execute_delete(config, workspace, review, materialize, *, confirmation=None):
     plan_id, snapshot = review["plan_id"], review["snapshot"]
     files = review["delete"]["workspace_files"]
     consumed = workspace / "plans" / "cluster-delete" / f"consumed-{plan_id}.json"
@@ -1265,6 +1298,7 @@ def _execute_delete(config, workspace, review, materialize):
         "deletion": "not-needed",
         "archive": str(archive) if archive else None,
         "machine_evidence": snapshot["machine_evidence"],
+        "confirmation": confirmation,
     }
     if "legacy_vm_removal" in snapshot:
         record["legacy_vm_removal"] = snapshot["legacy_vm_removal"]
@@ -1289,9 +1323,15 @@ def _execute_delete(config, workspace, review, materialize):
                     "minikube delete failed. The workspace files are unchanged; inspect the "
                     "profile before a new plan."
                 )
-            if not delete_safety.machines_removed(snapshot["machine_evidence"]):
+            # A zero exit code is not evidence: the native VM or container check decides.
+            removed, reason = delete_safety.removal(snapshot["machine_evidence"])
+            record["machine_check"] = {"removed": removed, "reason": reason}
+            if not removed:
                 record["status"] = "uncertain"
-                raise RuntimeError("VM removal could not be confirmed. Workspace files are unchanged.")
+                raise RuntimeError(
+                    f"VM or container removal could not be confirmed: {reason} "
+                    "Workspace files are unchanged."
+                )
             record["deletion"] = "completed"
             write_json(consumed, record)
         _reviewed_home(snapshot)
@@ -1354,12 +1394,32 @@ def _execute_delete(config, workspace, review, materialize):
     return record
 
 
-# Inputs: create-mode configuration, workspace, workspace-file mode, optional reviewed ID, execution
-# and unmanaged-data flags, and the CLI's configure function. Outputs: plan, preview, or deletion report.
+# Inputs: reviewed delete snapshot. Outputs: whether its data-loss inventory lists unmanaged data.
+# Purpose: decide whether execution needs explicit acceptance beyond the profile name. Dependencies: none.
+def _lists_unmanaged(snapshot):
+    return any(((snapshot.get("data_loss") or {}).get("unmanaged") or {}).values())
+
+
+# Inputs: machine evidence. Outputs: a sentence naming the post-delete check, or None.
+# Purpose: show reviewers how VM or container removal will be confirmed. Dependencies: delete_safety.
+def _removal_check(evidence):
+    check = delete_safety.DELETE_CHECKS.get((evidence or {}).get("driver"))
+    if not delete_safety.confirmable(evidence):
+        return None
+    return {
+        "process": "Each recorded VM process ID must exit.",
+        "container": "Each recorded container ID must be absent from a full container listing.",
+        "libvirt": "Each recorded libvirt domain UUID must be absent from `virsh list --all --uuid`.",
+    }[check] + " Profile, machine, and kubeconfig records must also be gone."
+
+
+# Inputs: create-mode configuration, workspace, workspace-file mode (default keep), optional reviewed ID,
+# execution flag, the user's profile confirmation, unmanaged-data acceptance, and the CLI's configure
+# function. Outputs: plan, preview, or deletion report.
 # Purpose: reviewed deletion of a profile this workspace created. Dependencies: private plans.
 def delete(
-    config, workspace, files, plan_id=None, execute=False, include_unmanaged=False, materialize=None, *,
-    confirm_legacy_vm_removal=False,
+    config, workspace, files="keep", plan_id=None, execute=False, include_unmanaged=False,
+    materialize=None, *, confirm_legacy_vm_removal=False, confirmed_profile=None,
 ):
     directory = workspace / "plans" / "cluster-delete"
     if _workspace_creation(config, workspace)[0] is None:
@@ -1367,7 +1427,9 @@ def delete(
             "delete applies only to a profile this workspace created; this workspace has no "
             "complete creation report."
         )
-    options = {"workspace_files": files, "include_unmanaged": include_unmanaged}
+    # Unmanaged-data acceptance belongs to the confirmation, not to the plan, so one plan and one
+    # confirmation cover the whole decision.
+    options = {"workspace_files": files}
     if confirm_legacy_vm_removal:
         options["confirm_legacy_vm_removal"] = True
     if plan_id is None:
@@ -1378,8 +1440,7 @@ def delete(
             "source_hashes": _sources(),
             "delete": options,
             "snapshot": _delete_snapshot(
-                config, workspace, files, include_unmanaged,
-                confirm_legacy_vm_removal=confirm_legacy_vm_removal,
+                config, workspace, files, confirm_legacy_vm_removal=confirm_legacy_vm_removal,
             ),
         }
         review["plan_id"] = runtime._digest(review)
@@ -1396,7 +1457,7 @@ def delete(
         if review["delete"] != options:
             raise RuntimeError(
                 "This delete plan was prepared with different --workspace-files or "
-                "--include-unmanaged or --confirm-legacy-vm-removal options; repeat them exactly."
+                "--confirm-legacy-vm-removal options; repeat them exactly."
             )
         if (directory / f"consumed-{plan_id}.json").exists():
             raise RuntimeError(
@@ -1410,8 +1471,25 @@ def delete(
         if review["snapshot"]["blockers"]:
             raise RuntimeError("The reviewed delete plan is blocked; resolve it and prepare a new plan.")
         if execute:
+            # The confirmation binds to this reviewed plan; nothing is read or run before it matches.
+            reviewed = review["snapshot"]
+            if confirmed_profile != reviewed["profile"]:
+                raise RuntimeError(
+                    f"The confirmed name {confirmed_profile!r} does not match the reviewed profile "
+                    f"{reviewed['profile']!r}; minikube delete was not run."
+                )
+            if _lists_unmanaged(reviewed) and not include_unmanaged:
+                raise RuntimeError(
+                    "The reviewed plan lists unmanaged data in data_loss. Confirming the profile "
+                    "name does not accept that loss; repeat with --include-unmanaged only after the "
+                    "user explicitly accepts it. minikube delete was not run."
+                )
+            if include_unmanaged and not _lists_unmanaged(reviewed):
+                raise RuntimeError(
+                    "The reviewed plan lists no unmanaged data; omit --include-unmanaged."
+                )
             current = _delete_snapshot(
-                config, workspace, files, include_unmanaged, plan_id=plan_id,
+                config, workspace, files, plan_id=plan_id,
                 confirm_legacy_vm_removal=confirm_legacy_vm_removal,
             )
             if current != review["snapshot"]:
@@ -1419,7 +1497,8 @@ def delete(
                     "Host, Minikube, profile, identity, cluster data, or workspace evidence changed "
                     "since review; prepare a fresh plan."
                 )
-            return _execute_delete(config, workspace, review, materialize)
+            accepted = {"profile": confirmed_profile, "unmanaged_data": include_unmanaged}
+            return _execute_delete(config, workspace, review, materialize, confirmation=accepted)
     snapshot = review["snapshot"]
     effects = {
         "keep": "Workspace files stay in place and the creation report becomes `deleted`; "
@@ -1435,6 +1514,8 @@ def delete(
             "environment does not manage. Shared Minikube caches, other profiles, and host mounts "
             "are untouched. " + effects
         )
+    unmanaged = _lists_unmanaged(snapshot)
+    evidence = snapshot["machine_evidence"]
     return {
         "status": "blocked" if snapshot["blockers"] else "planned" if plan_id is None else "preview",
         "plan_id": review["plan_id"],
@@ -1443,12 +1524,19 @@ def delete(
         "kubeconfig": snapshot["kubeconfig"],
         "minikube": snapshot["minikube"],
         "minikube_home": snapshot["minikube_home"],
+        "minikube_home_source": snapshot.get("minikube_home_source"),
         "action": snapshot["action"],
         "delete_command": snapshot["delete_command"],
         "workspace_files": files,
-        "include_unmanaged": include_unmanaged,
+        "driver": (evidence or {}).get("driver"),
+        "removal_check": _removal_check(evidence),
+        # One confirmation: the user types the profile name and, when listed, accepts unmanaged loss.
+        "confirmation": {
+            "profile": snapshot["profile"],
+            "unmanaged_data_acceptance_required": unmanaged,
+        },
         "data_loss": snapshot["data_loss"],
-        "machine_evidence": snapshot["machine_evidence"],
+        "machine_evidence": evidence,
         **({"legacy_vm_removal": snapshot["legacy_vm_removal"]} if "legacy_vm_removal" in snapshot else {}),
         "identity": snapshot.get("identity"),
         "effects": effects,

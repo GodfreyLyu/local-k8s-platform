@@ -16,7 +16,7 @@ Live runs on 2026-11-22 and 2026-11-23 created a three-node krunkit Minikube pro
 
 | Area | Current support |
 |---|---|
-| Cluster | Reuse an existing Minikube cluster, or create a new, explicitly named profile through a reviewed plan. A separately reviewed `--overwrite` plan recreates that profile when it is missing or no longer matches the workspace records. The previous workspace is archived. A separately reviewed `delete` plan deletes the profile and keeps, archives, or purges the workspace files. |
+| Cluster | Reuse an existing Minikube cluster, or create a new, explicitly named profile through a reviewed plan. A separately reviewed `--overwrite` plan recreates that profile when it is missing or no longer matches the workspace records. The previous workspace is archived. A separately reviewed `delete` plan deletes the profile after the user confirms its name. It reads the driver from the profile record and confirms that the VM or container is gone for every creatable driver. Workspace files are kept by default, or archived or purged on request. |
 | Configuration | Choose PostgreSQL, Kafka, the GPU plugin, or any combination. Set names, resource requests, storage, and application access. |
 | Environment checks | Read cluster identity, ownership, node capacity, DNS, storage, and required operators. |
 | Prerequisites | Reuse compatible installations or prepare reviewed plans for missing Operators, minimal Prometheus, and local OpenSSL. |
@@ -130,6 +130,15 @@ python3 -B scripts/platform.py --config ../demo-environment.json --workspace "$H
 ```
 
 Conflicting profiles, planned machine names, or kubeconfig entries block creation. Later operations use the identity recorded when the cluster was created. See [Create a Minikube cluster](references/operations.md#create-a-minikube-cluster).
+
+To delete a profile this workspace created, plan from the workspace alone, review the data loss, then confirm the profile name:
+
+```sh
+python3 -B scripts/platform.py --workspace "$HOME/local-k8s-workspaces/demo" delete --profile demo-dev
+python3 -B scripts/platform.py --workspace "$HOME/local-k8s-workspaces/demo" delete --workspace-files keep --profile demo-dev --plan-id REVIEWED_PLAN_ID --execute
+```
+
+The plan uses the saved configuration, the recorded Minikube home, and the driver from the profile record. Unmanaged data needs an explicit `--include-unmanaged` acceptance with the same confirmation. Delete is tested offline for `krunkit`, `vfkit`, `qemu2`, `docker`, `podman`, and `kvm2`; only krunkit has live runs. See [Delete a created cluster](references/operations.md#delete-a-created-cluster).
 
 Generate the local workspace:
 

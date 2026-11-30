@@ -1,7 +1,9 @@
-"""Purpose: collect cluster data, native VM, and workspace removal evidence for reviewed deletion."""
+"""Purpose: collect cluster data, native VM or container, and workspace removal evidence for reviewed deletion."""
 
+import json
 import os
 import re
+import shutil
 import stat
 from pathlib import Path
 
@@ -43,10 +45,29 @@ PLAN_FILES = {
 }
 PLAN_GROUPS = {"acceptance", "backup", "cluster", "cluster-delete", "prerequisites", "restore"}
 STAGE_ROOT = runtime.ROOT / "assets" / "infra" / "stacks"
-# Drivers whose VM removal after `minikube delete` can be confirmed independently of Minikube's
-# own records. krunkit writes one PID per machine and the process can be checked natively. Other
-# drivers can be created, but a delete plan for them is blocked before any command runs.
-CONFIRMED_DELETE_DRIVERS = {"krunkit"}
+# Native check per driver that identifies each machine before `minikube delete` and confirms it is
+# gone afterwards without Minikube's own records. The driver is read from the profile record, never
+# guessed from the configuration, container runtime, or creation defaults.
+DELETE_CHECKS = {
+    "krunkit": "process", "vfkit": "process", "qemu2": "process",
+    "docker": "container", "podman": "container", "kvm2": "libvirt",
+}
+CONFIRMED_DELETE_DRIVERS = set(DELETE_CHECKS)
+# Overwrite also starts a replacement profile; it stays limited to the driver with live evidence.
+CONFIRMED_OVERWRITE_DRIVERS = {"krunkit"}
+# PID file each VM driver writes in its machine directory, and the executable that must own the PID.
+# Linux truncates command names to 15 bytes, so the QEMU pattern accepts any qemu-system-* prefix.
+PROCESS_DRIVERS = {
+    "krunkit": ("krunkit.pid", r"krunkit"),
+    "vfkit": ("vfkit.pid", r"vfkit"),
+    "qemu2": ("qemu.pid", r"qemu-system-[A-Za-z0-9_.-]*"),
+}
+# Minikube labels every node container with its machine name.
+CONTAINER_LABEL = "name.minikube.sigs.k8s.io"
+CONTAINER_ID = r"[0-9a-f]{64}"
+DOMAIN_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+# Only local libvirt daemons; a remote URI could name another host's domains.
+LIBVIRT_URIS = {"qemu:///system", "qemu:///session"}
 
 
 # Inputs: cluster config and resource scope. Outputs: sorted listable resource names.
@@ -196,7 +217,7 @@ def data_loss(config, workspace):
 
 
 # Inputs: a process ID from a validated machine record. Outputs: whether it can still exist.
-# Purpose: probe native krunkit process removal independently of Minikube records. Dependencies: POSIX.
+# Purpose: probe native VM process removal independently of Minikube records. Dependencies: POSIX.
 def _process_exists(pid):
     try:
         os.kill(pid, 0)
@@ -207,13 +228,89 @@ def _process_exists(pid):
     return True
 
 
-# Inputs: a recorded PID. Outputs: whether a krunkit process owns it. Dependencies: POSIX ps.
-# Purpose: reject a stale machine PID that now identifies a different executable.
-def _krunkit_process(pid):
+# Inputs: a recorded PID and its driver. Outputs: whether that driver's executable owns it.
+# Purpose: reject a stale machine PID that now identifies a different executable. Dependencies: POSIX ps.
+def _driver_process(pid, driver):
     if not _process_exists(pid):
         return False
     process = run(["ps", "-p", str(pid), "-o", "comm="], timeout=10)
-    return not process.returncode and Path(process.stdout.strip()).name == "krunkit"
+    name = Path(process.stdout.strip()).name
+    return not process.returncode and bool(re.fullmatch(PROCESS_DRIVERS[driver][1], name))
+
+
+# Inputs: profile record and profile name. Outputs: one machine name per profile node.
+# Purpose: follow Minikube's naming: NAME for the primary node, NAME-mNN for the others.
+def _machine_names(profile, name):
+    nodes = [node["Name"] for node in profile["Nodes"]]
+    if not nodes or any(not re.fullmatch(r"[a-z0-9-]*", node) for node in nodes):
+        raise RuntimeError("Cannot establish the profile's machine names.")
+    return [name if not node or len(nodes) == 1 else f"{name}-{node}" for node in nodes]
+
+
+# Inputs: executable name. Outputs: its resolved path. Purpose: pin the driver CLI used for evidence
+# and the later removal check. Dependencies: PATH lookup.
+def _tool(name):
+    path = shutil.which(name)
+    if not path:
+        raise RuntimeError(f"Cannot find {name} to identify the profile's machines.")
+    return str(Path(path).resolve())
+
+
+# Inputs: reviewed Minikube home, VM driver, and machine names. Outputs: one verified PID per machine.
+# Purpose: identify running VM processes from their PID files. Dependencies: POSIX process probes.
+def _process_ids(home, driver, machines):
+    pids = []
+    for machine in machines:
+        pid_text = (home / "machines" / machine / PROCESS_DRIVERS[driver][0]).read_text().strip()
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", pid_text):
+            raise RuntimeError(f"Cannot establish the {driver} process for {machine}.")
+        pid = int(pid_text)
+        if pid <= 1 or pid > 2147483647 or not _driver_process(pid, driver) or pid in pids:
+            raise RuntimeError(f"Cannot verify the running {driver} process for {machine}.")
+        pids.append(pid)
+    return pids
+
+
+# Inputs: container CLI, driver, and machine name. Outputs: the running node container's full ID.
+# Purpose: bind the review to the exact container Minikube labeled for this machine. Dependencies: CLI.
+def _container_id(tool, driver, machine):
+    result = run([tool, "container", "inspect", machine], timeout=30)
+    try:
+        items = json.loads(result.stdout) if not result.returncode else None
+    except json.JSONDecodeError:
+        items = None
+    item = items[0] if isinstance(items, list) and len(items) == 1 else None
+    if not isinstance(item, dict):
+        raise RuntimeError(f"Cannot inspect the {driver} container for {machine}.")
+    identifier = item.get("Id")
+    labels = (item.get("Config") or {}).get("Labels") or {}
+    if not isinstance(identifier, str) or not re.fullmatch(CONTAINER_ID, identifier):
+        raise RuntimeError(f"Cannot establish the {driver} container ID for {machine}.")
+    if labels.get(CONTAINER_LABEL) != machine or (item.get("State") or {}).get("Running") is not True:
+        raise RuntimeError(f"The {driver} container {machine} is not a running Minikube node.")
+    return identifier
+
+
+# Inputs: virsh path and connection URI. Outputs: command prefix with a fixed message locale.
+# Purpose: keep virsh field labels parseable on localized hosts. Dependencies: /usr/bin/env.
+def _virsh(tool, uri):
+    return ["/usr/bin/env", "LC_ALL=C", tool, "-c", uri]
+
+
+# Inputs: virsh path, connection URI, and machine name. Outputs: the running domain's UUID.
+# Purpose: identify the libvirt domain independently of Minikube records. Dependencies: virsh.
+def _domain_uuid(tool, uri, machine):
+    result = run(_virsh(tool, uri) + ["dominfo", machine], timeout=30)
+    fields = {
+        key.strip(): value.strip()
+        for key, _, value in (line.partition(":") for line in result.stdout.splitlines())
+    }
+    uuid = fields.get("UUID", "")
+    if result.returncode or fields.get("Name") != machine or not re.fullmatch(DOMAIN_UUID, uuid):
+        raise RuntimeError(f"Cannot establish the libvirt domain for {machine}.")
+    if fields.get("State") != "running":
+        raise RuntimeError(f"The libvirt domain {machine} is not running.")
+    return uuid
 
 
 # Inputs: reviewed Minikube home and profile name. Outputs: live driver removal evidence.
@@ -221,32 +318,118 @@ def _krunkit_process(pid):
 def machine_evidence(home, name):
     profile = read_json(home / "profiles" / name / "config.json")
     driver = profile["Driver"]
-    if driver not in CONFIRMED_DELETE_DRIVERS:
+    check = DELETE_CHECKS.get(driver)
+    if check is None:
         return {"driver": driver, "pids": None}
-    nodes = [node["Name"] for node in profile["Nodes"]]
-    if not nodes or any(not re.fullmatch(r"[a-z0-9-]*", node) for node in nodes):
-        raise RuntimeError("Cannot establish the krunkit profile's machine names.")
-    machines = [name if not node or len(nodes) == 1 else f"{name}-{node}" for node in nodes]
-    pids = []
-    for machine in machines:
-        path = home / "machines" / machine / "krunkit.pid"
-        pid_text = path.read_text().strip()
-        if not re.fullmatch(r"[1-9][0-9]{0,9}", pid_text):
-            raise RuntimeError(f"Cannot establish the krunkit process for {machine}.")
-        pid = int(pid_text)
-        if pid <= 1 or pid > 2147483647 or not _krunkit_process(pid) or pid in pids:
-            raise RuntimeError(f"Cannot verify the running krunkit process for {machine}.")
-        pids.append(pid)
-    return {"driver": driver, "pids": pids}
+    machines = _machine_names(profile, name)
+    if check == "process":
+        return {"driver": driver, "pids": _process_ids(home, driver, machines)}
+    if check == "container":
+        tool = _tool(driver)
+        return {
+            "driver": driver,
+            "tool": tool,
+            "containers": [
+                {"machine": machine, "id": _container_id(tool, driver, machine)} for machine in machines
+            ],
+        }
+    # Minikube's kvm2 default connection applies when the profile leaves it empty.
+    uri = profile.get("KVMQemuURI") or "qemu:///system"
+    if uri not in LIBVIRT_URIS:
+        raise RuntimeError(f"Libvirt connection {uri} is not a local system or session daemon.")
+    tool = _tool("virsh")
+    return {
+        "driver": driver,
+        "tool": tool,
+        "connection": uri,
+        "domains": [{"machine": machine, "uuid": _domain_uuid(tool, uri, machine)} for machine in machines],
+    }
 
 
-# Inputs: saved driver evidence. Outputs: whether every identified VM is gone.
-# Purpose: treat unsupported drivers and unconfirmed processes as uncertain. Dependencies: POSIX.
+# Inputs: saved driver evidence. Outputs: the native identifiers it covers, or an empty list.
+# Purpose: compare evidence across attempts regardless of driver. Dependencies: none.
+def evidence_ids(evidence):
+    evidence = evidence or {}
+    # Records from earlier builds hold only PIDs; treat them as process evidence.
+    check = DELETE_CHECKS.get(evidence.get("driver"), "process" if "pids" in evidence else None)
+    if check == "process":
+        return list(evidence.get("pids") or [])
+    if check == "container":
+        return [item.get("id") for item in evidence.get("containers") or []]
+    if check == "libvirt":
+        return [item.get("uuid") for item in evidence.get("domains") or []]
+    return []
+
+
+# Inputs: saved driver evidence. Outputs: whether its driver has a native exit check and identifiers.
+# Purpose: refuse a delete whose result could never be confirmed. Dependencies: DELETE_CHECKS.
+def confirmable(evidence):
+    return (evidence or {}).get("driver") in DELETE_CHECKS and bool(evidence_ids(evidence))
+
+
+# Inputs: saved driver evidence and identifiers already covered elsewhere. Outputs: reduced evidence.
+# Purpose: check only machines that a new delete does not handle itself. Dependencies: none.
+def without(evidence, covered):
+    covered = set(covered)
+    reduced = dict(evidence)
+    if isinstance(evidence.get("pids"), list):
+        reduced["pids"] = [pid for pid in evidence["pids"] if pid not in covered]
+    for key, field in (("containers", "id"), ("domains", "uuid")):
+        if isinstance(evidence.get(key), list):
+            reduced[key] = [item for item in evidence[key] if item.get(field) not in covered]
+    return reduced
+
+
+# Inputs: listing command, identifier pattern, and identifiers. Outputs: identifiers still listed, or
+# None when the listing cannot be read. Purpose: confirm absence from a complete native inventory.
+def _still_listed(command, pattern, identifiers):
+    try:
+        result = run(command, timeout=30)
+    except RuntimeError:
+        return None
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode or any(not re.fullmatch(pattern, line) for line in lines):
+        return None
+    return sorted(set(identifiers) & set(lines))
+
+
+# Inputs: saved driver evidence. Outputs: (removed, reason). Purpose: confirm that each identified VM
+# process exited or container or domain is gone; an unreadable inventory stays uncertain.
+# Dependencies: POSIX process probes, the reviewed container CLI, or virsh.
+def removal(evidence):
+    evidence = evidence or {}
+    driver = evidence.get("driver")
+    identifiers = evidence_ids(evidence)
+    if not confirmable(evidence):
+        return False, f"Driver {driver} has no recorded machine identifiers to check."
+    check = DELETE_CHECKS[driver]
+    if check == "process":
+        if any(not isinstance(pid, int) or not 1 < pid <= 2147483647 for pid in identifiers):
+            return False, f"The recorded {driver} process IDs are invalid."
+        running = [pid for pid in identifiers if _process_exists(pid)]
+        if running:
+            return False, f"{driver} process {', '.join(map(str, running))} still exists."
+        return True, f"Every recorded {driver} process exited."
+    if not isinstance(evidence.get("tool"), str):
+        return False, f"The {driver} evidence has no reviewed tool path to list machines."
+    if check == "container":
+        command = [evidence["tool"], "ps", "--all", "--no-trunc", "--format", "{{.ID}}"]
+        pattern, noun = CONTAINER_ID, f"{driver} container"
+    else:
+        command = _virsh(evidence["tool"], evidence["connection"]) + ["list", "--all", "--uuid"]
+        pattern, noun = DOMAIN_UUID, "libvirt domain"
+    remaining = _still_listed(command, pattern, identifiers)
+    if remaining is None:
+        return False, f"Cannot list every {noun} to confirm removal."
+    if remaining:
+        return False, f"{noun} {', '.join(remaining)} still exists."
+    return True, f"Every recorded {noun} is gone."
+
+
+# Inputs: saved driver evidence. Outputs: whether every identified VM or container is gone.
+# Purpose: treat unsupported drivers and unconfirmed machines as uncertain. Dependencies: removal.
 def machines_removed(evidence):
-    pids = (evidence or {}).get("pids")
-    return bool(pids) and all(
-        isinstance(pid, int) and 1 < pid <= 2147483647 and not _process_exists(pid) for pid in pids
-    )
+    return removal(evidence)[0]
 
 
 # Inputs: workspace-relative parts, entry kind, and packaged stage names. Outputs: known artifact.

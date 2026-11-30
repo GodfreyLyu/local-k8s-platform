@@ -18,8 +18,8 @@ Every `platform.py` action loads the configuration and locks the workspace. It r
 | `cluster --plan-id ID --execute` | Save the verified cluster binding, creation result, and suggested API addresses. | Run the reviewed `minikube start` once for the new profile. |
 | `cluster --overwrite` | Compare the created profile with the workspace records; save a review and plan ID. | Read-only Minikube and API checks. |
 | `cluster --overwrite --plan-id ID --execute` | Archive the previous workspace files and record the replacement. | `minikube delete` (only for the reviewed `overwrite` action), then `minikube start`. |
-| `delete --workspace-files MODE` | Save a review with the data-loss inventory and plan ID. | Read-only Minikube and API inventory. |
-| `delete ... --plan-id ID --execute` | Keep, archive, or purge the workspace files as reviewed. | `minikube delete` for the reviewed profile. |
+| `delete [--profile NAME] [--workspace-files MODE]` | Save a review with the data-loss inventory, machine identities, and plan ID. `--config` is optional; the mode defaults to `keep`. | Read-only Minikube, driver, and API inventory. |
+| `delete ... --profile NAME --plan-id ID --execute` | Keep, archive, or purge the workspace files as reviewed, after native removal is confirmed. | `minikube delete` for the reviewed, confirmed profile. |
 | `prerequisites` | Save a review and plan ID for selected dependencies. | Read inventory and create permissions. No writes. |
 | `prerequisites --plan-id ID` | Preview a saved dependency plan. | None. |
 | `prerequisites --plan-id ID --execute` | Install reviewed local packages and record partial results. | Create missing reviewed namespaces, CRDs, RBAC, and workloads. |
@@ -95,7 +95,7 @@ Results map to plan actions:
 | Readable profile, all checks match | `unchanged` | Nothing to execute. PID files are optional for this comparison. |
 | Readable profile, identity or any object differs | `overwrite` | `minikube delete --profile=NAME`, confirm every krunkit process exited, then archive and start once. |
 | Profile cannot be read (stopped, invalid, API down) | blocked | Start it outside this workflow and plan again. |
-| Readable profile that differs, on a driver without independent exit evidence (any driver other than `krunkit`) | blocked | No delete is planned. Verify the profile, Minikube home, and kubeconfig yourself before any manual recreation. |
+| Readable profile that differs, on any driver other than `krunkit` | blocked | No delete is planned; overwrite has no live-verified replacement path for those drivers. Use `delete`, whose native checks cover every creatable driver, and then `cluster --overwrite` to recreate the missing profile. |
 | An earlier delete or overwrite left a recorded VM running outside the PIDs covered by this deletion | blocked | Confirm that VM has exited before replanning. |
 
 Machine records or kubeconfig entries left without a profile still block `recreate-missing`, and the plan does not clean them up. Comparisons cover existence, UID, and ownership only. They ignore spec drift, which stage plans handle without deleting anything.
@@ -112,7 +112,14 @@ Once the profile, machine records, and kubeconfig entries are absent, prepare a 
 
 ## Delete a created cluster
 
-Use this only with `cluster.mode=create` and a workspace whose creation report records the Minikube home. Choose how to handle the workspace files with `--workspace-files`, which has no default:
+Use this only with `cluster.mode=create` and a workspace whose creation report records the Minikube home. The user names the profile; nothing else is needed from them.
+
+- `--config` is optional. Without it, `delete` loads the workspace's saved, resolved `environment.json`, and `configure` still compares it with the workspace binding. A workspace without that file has no creation record, so the command stops and says so.
+- `--profile NAME` is optional when planning and required with `--execute`, where it carries the user's confirmation. A name other than the workspace's `cluster.name` stops before any tool runs.
+- The Minikube home comes from the creation record. The plan uses the ambient `MINIKUBE_HOME` or the creation plan's home argument when one of them resolves to the recorded home, and the recorded path otherwise. `minikube_home_source` in the plan says which one. The kubeconfig and context come from the saved configuration and must match the creation identity.
+- The driver comes from the live profile record (`profiles/NAME/config.json`), never from the container runtime or creation defaults. A driver that differs from the workspace's creation configuration blocks the plan.
+
+Workspace files default to `keep`. `archive` and `purge` are advanced options the user chooses explicitly:
 
 | Mode | Workspace files after deletion | Next step |
 |---|---|---|
@@ -124,14 +131,19 @@ Use this only with `cluster.mode=create` and a workspace whose creation report r
 
 ### Driver support
 
-| Driver | `cluster` create | `delete` and `cluster --overwrite` of a drifted profile |
-|---|---|---|
-| `krunkit` | Supported; live runs on 2026-11-22 and 2026-11-23. Socket paths are checked. | Supported. Planning and execution check each machine's PID before and after the data-loss inventory or state comparison. Execution checks again immediately before deletion. A PID change invalidates the review. Every checked process must exit after `minikube delete`. |
-| `docker`, `podman`, `vfkit`, `qemu2`, `kvm2` | Accepted by configuration; not run live. | Blocked at planning. No independent check of container or VM exit is implemented, so a deletion could not be confirmed. Overwrite of a missing profile (`recreate-missing`) runs no delete and stays available. |
+Every driver is checked the same way. Planning records each machine's native identifier before and after the data-loss inventory, and a change invalidates the review. Execution reads them again immediately before `minikube delete`. After the delete, every recorded identifier must be gone, and the profile, machine, and kubeconfig records must be clear. Machine names follow Minikube: `NAME` for the first node and `NAME-m02`, `NAME-m03`, and so on.
 
-Support for another driver needs a native exit check that does not rely on Minikube's own records, plus offline and live evidence.
+| Driver | `cluster` create | `delete`: identity recorded before deletion | `delete`: removal confirmed after deletion | `cluster --overwrite` of a drifted profile |
+|---|---|---|---|---|
+| `krunkit` | Supported; live runs on 2026-11-22 and 2026-11-23. Socket paths are checked. | PID in `machines/M/krunkit.pid`, owned by a `krunkit` process. | Every PID has exited. | Supported, with the same PID checks. |
+| `vfkit` | Accepted by configuration; not run live. | PID in `machines/M/vfkit.pid`, owned by a `vfkit` process. | Every PID has exited. | Blocked at planning. |
+| `qemu2` | Accepted by configuration; not run live. | PID in `machines/M/qemu.pid`, owned by a `qemu-system-*` process. | Every PID has exited. | Blocked at planning. |
+| `docker`, `podman` | Accepted by configuration; not run live. | `container inspect M` from that CLI: a full 64-hex ID, a running state, and the label `name.minikube.sigs.k8s.io=M`. | No recorded ID appears in `ps --all --no-trunc`. | Blocked at planning. |
+| `kvm2` | Accepted by configuration; not run live. | `virsh -c URI dominfo M` with `LC_ALL=C`: a running domain and its UUID. `URI` is the profile's `KVMQemuURI`, default `qemu:///system`; only `qemu:///system` and `qemu:///session` are accepted. | No recorded UUID appears in `virsh -c URI list --all --uuid`. | Blocked at planning. |
 
-1. Run `delete --workspace-files MODE`. The plan reports one action:
+Delete support for `vfkit`, `qemu2`, `docker`, `podman`, and `kvm2` is tested offline with fake tools only. The PID file names, container labels, and libvirt fields follow Minikube's driver conventions and still need a live run on each host driver. A container CLI that needs `sudo`, such as rootful Podman, fails the inspect step and blocks the plan. Overwrite of a missing profile (`recreate-missing`) runs no delete and stays available for every driver. A profile record naming any other driver blocks the delete plan before identity or data reads.
+
+1. Run `delete` (optionally with `--profile NAME` and `--workspace-files MODE`). The plan reports one action:
 
    | Live evidence | Action | Execution |
    |---|---|---|
@@ -141,12 +153,14 @@ Support for another driver needs a native exit check that does not rely on Minik
    | Identity differs from the creation report | blocked | The profile is not this workspace's cluster. Delete it yourself if that is intended. |
    | Profile present after a `keep` deletion | blocked | It was created elsewhere. |
    | Leftover machine or kubeconfig records without a profile | blocked | Inspect and remove them yourself. |
-   | Profile on a driver without independent exit evidence (any driver other than `krunkit`) | blocked | Profile identity and data loss remain unverified. Before any manual deletion, verify the named profile in the reported Minikube home against the configured kubeconfig and review the data loss. |
+   | Profile record names a driver other than the one this workspace created it with | blocked | It is not this workspace's profile. |
+   | Machine identity cannot be read (missing PID file, stopped container or domain, unavailable driver CLI, remote libvirt URI) | blocked | The reason names the machine and the failed check. |
+   | Profile record names a driver outside the table above | blocked | Profile identity and data loss remain unverified. Before any manual deletion, verify the named profile in the reported Minikube home against the configured kubeconfig and review the data loss. |
 
-2. Review `data_loss`. It records live UIDs from listable Kubernetes APIs, including PVCs, PVs, ConfigMaps, Secret metadata, and custom resources. A claim needs its own workspace record or a verified live controller reference. A PV needs a verified binding to a managed claim. The presence of an object in a managed or system namespace gives no ownership evidence. Unmanaged objects, including system objects without ownership evidence, require `--include-unmanaged`. Incomplete discovery or list access blocks the plan. A context that references a profile-named cluster or user also blocks deletion.
-3. After authorization of that plan, run `delete --workspace-files MODE [--include-unmanaged] --plan-id ID --execute` with the same options. Execution repeats the live inventory and detects replaced objects by UID. `archive` reserves its directory before deleting anything. `purge` reviews nested artifacts, blocks on unknown entries, and unlinks only the reviewed files.
+2. Review `data_loss`. It records live UIDs from listable Kubernetes APIs, including PVCs, PVs, ConfigMaps, Secret metadata, and custom resources. A claim needs its own workspace record or a verified live controller reference. A PV needs a verified binding to a managed claim. The presence of an object in a managed or system namespace gives no ownership evidence. Unmanaged objects, including system objects without ownership evidence, set `confirmation.unmanaged_data_acceptance_required`. The plan is not blocked, but execution needs the user's explicit acceptance of exactly that listed data. Incomplete discovery or list access blocks the plan. A context that references a profile-named cluster or user also blocks deletion.
+3. Present one confirmation: profile, Minikube home, driver, removal check, delete command, workspace handling, and data loss, with any unmanaged data listed. The user confirms the profile name, and accepts the unmanaged data loss explicitly when it is listed. Then run the summary's `Next` command: `delete --workspace-files MODE --profile NAME [--include-unmanaged] --plan-id ID --execute`. A wrong or missing name, a missing acceptance for listed unmanaged data, or `--include-unmanaged` on a plan that lists none refuses before any cluster read. Execution then repeats the live inventory and the machine identity check and detects replaced objects by UID. A profile replaced under the same name, changed data, or a new container, domain, or PID invalidates the plan. `archive` reserves its directory before deleting anything. `purge` reviews nested artifacts, blocks on unknown entries, and unlinks only the reviewed files. The consumed plan and `reports/cluster-delete.json` record the confirmation.
 
-A failure or interruption before workspace handling leaves existing workspace data and the creation report in place. A timeout or Ctrl-C while `minikube delete` is running records the deletion as `uncertain`. Ctrl-C during deletion or removal checks also sets `interrupted: true` and exits with status 130. Workspace handling requires every recorded krunkit process to exit and all profile, machine, and kubeconfig records to be cleared. A plan whose saved evidence has no process IDs is refused before `minikube delete` runs. For an earlier unconfirmed delete, the consumed plan preserves the VM evidence. A retry still requires independent confirmation of VM exit.
+A failure or interruption before workspace handling leaves existing workspace data and the creation report in place. A timeout or Ctrl-C while `minikube delete` is running records the deletion as `uncertain`. Ctrl-C during deletion or removal checks also sets `interrupted: true` and exits with status 130. A zero exit code from `minikube delete` is not evidence of removal. Workspace handling requires every recorded VM process to exit, or every recorded container or domain to be absent from a complete listing, and all profile, machine, and kubeconfig records to be cleared. A surviving machine or an unreadable listing records `uncertain` with `machine_check.reason`, keeps the workspace files, and leaves the creation report `created`. A plan whose saved evidence has no machine identifiers is refused before `minikube delete` runs. For an earlier unconfirmed delete, the consumed plan preserves the machine evidence. Later plans stay blocked until the same native check confirms removal.
 
 After removal is confirmed, workspace handling can fail or be interrupted. Ctrl-C during `archive` or `purge` still exits with status 130. Some files may already have been moved or unlinked, and the consumed plan may already say `deleted`. Inspect the workspace, its `archive/` directory, and any remaining reports before retrying.
 

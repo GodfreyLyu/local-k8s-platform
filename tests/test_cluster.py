@@ -21,13 +21,18 @@ import secret_metadata
 from config import load_config
 from io_utils import read_json, write_json
 
+# Driver tests read real profile records through fake driver tools with the unpatched reader.
+REAL_MACHINE_EVIDENCE = delete_safety.machine_evidence
+
 SPEC = importlib.util.spec_from_file_location("cluster_cli", SCRIPTS / "platform.py")
 CLI = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CLI)
 
 FAKE_MINIKUBE = """# Purpose: simulate minikube version, profile listing, and start in private files.
+import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -63,9 +68,39 @@ elif arguments[:1] == ["start"]:
         print("X Exiting due to GUEST_PROVISION: error provisioning guest", file=sys.stderr)
         sys.exit(1)
     version = next(item.split("=", 1)[1] for item in arguments if item.startswith("--kubernetes-version="))
+    driver = next(item.split("=", 1)[1] for item in arguments if item.startswith("--driver="))
+    count = int(next(item.split("=", 1)[1] for item in arguments if item.startswith("--nodes=")))
+    nodes = [""] + [f"m{index:02d}" for index in range(2, count + 1)]
+    machines = [name if not node else f"{name}-{node}" for node in nodes]
     profile = Path(os.environ["MINIKUBE_HOME"]) / "profiles" / name
     profile.mkdir(parents=True)
-    (profile / "config.json").write_text(json.dumps({"KubernetesConfig": {"KubernetesVersion": version}}))
+    record = {
+        "Driver": driver,
+        "Nodes": [{"Name": node} for node in nodes],
+        "KubernetesConfig": {"KubernetesVersion": version},
+    }
+    if driver == "kvm2":
+        record["KVMQemuURI"] = state.get("kvm_uri", "qemu:///system")
+    (profile / "config.json").write_text(json.dumps(record))
+    if state.get("machine_records"):
+        # Model each driver's native machine identity: a PID file, a node container, or a domain.
+        generation = state.get("generation", 0)
+        state["machines"] = machines
+        for index, machine in enumerate(machines):
+            folder = Path(os.environ["MINIKUBE_HOME"]) / "machines" / machine
+            folder.mkdir(parents=True)
+            seed = hashlib.sha256(f"{machine}-{generation}".encode()).hexdigest()
+            pid_file = {"krunkit": "krunkit.pid", "vfkit": "vfkit.pid", "qemu2": "qemu.pid"}.get(driver)
+            if pid_file:
+                pid = 40000 + 10 * generation + index
+                (folder / pid_file).write_text(str(pid))
+                state.setdefault("process_comm", {})[str(pid)] = state.get("comm", f"/usr/local/bin/{driver}")
+            elif driver in {"docker", "podman"}:
+                state.setdefault("containers", {})[machine] = seed
+            elif driver == "kvm2":
+                state.setdefault("domains", {})[machine] = (
+                    f"{seed[:8]}-{seed[8:12]}-{seed[12:16]}-{seed[16:20]}-{seed[20:32]}"
+                )
     kubeconfig = Path(os.environ["KUBECONFIG"])
     if not kubeconfig.exists():
         kubeconfig.write_text("apiVersion: v1\\nkind: Config\\n")
@@ -96,9 +131,85 @@ elif arguments[:1] == ["delete"]:
     state["objects"] = {}
     if not state.get("retain_vm"):
         state["vm_present"] = False
+    for machine in state.get("machines", []):
+        shutil.rmtree(Path(os.environ["MINIKUBE_HOME"]) / "machines" / machine, ignore_errors=True)
     path.write_text(json.dumps(state))
 else:
     sys.exit(64)
+"""
+
+FAKE_CONTAINERS = """# Purpose: simulate docker or podman node container inspection and listing from private files.
+import json
+import os
+import sys
+from pathlib import Path
+
+state = json.loads(Path(os.environ["FAKE_STATE"]).read_text())
+arguments = sys.argv[1:]
+with Path(os.environ["FAKE_LOG"]).open("a") as log:
+    log.write(json.dumps({"tool": Path(sys.argv[0]).name, "argv": arguments}) + "\\n")
+containers = state.get("containers", {}) if state.get("vm_present") else {}
+if arguments[:2] == ["container", "inspect"] and len(arguments) == 3:
+    machine = arguments[2]
+    if machine not in containers:
+        print(f"Error: No such container: {machine}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps([{
+        "Id": containers[machine],
+        "State": {"Running": not state.get("stopped")},
+        "Config": {"Labels": {"name.minikube.sigs.k8s.io": machine, "created_by.minikube.sigs.k8s.io": "true"}},
+    }]))
+elif arguments == ["ps", "--all", "--no-trunc", "--format", "{{.ID}}"]:
+    if state.get("listing_fails"):
+        sys.exit(1)
+    # An unrelated container shows that removal checks look only for the recorded IDs.
+    print("\\n".join(["f" * 64, *containers.values()]))
+else:
+    sys.exit(64)
+"""
+
+FAKE_VIRSH = """# Purpose: simulate libvirt domain inspection and listing from private files.
+import json
+import os
+import sys
+from pathlib import Path
+
+state = json.loads(Path(os.environ["FAKE_STATE"]).read_text())
+arguments = sys.argv[1:]
+with Path(os.environ["FAKE_LOG"]).open("a") as log:
+    log.write(json.dumps({"tool": "virsh", "argv": arguments, "lc_all": os.environ.get("LC_ALL")}) + "\\n")
+if arguments[:1] != ["-c"] or arguments[1] != state.get("kvm_uri", "qemu:///system"):
+    sys.exit(1)
+domains = state.get("domains", {}) if state.get("vm_present") else {}
+command = arguments[2:]
+if command[:1] == ["dominfo"] and len(command) == 2:
+    if command[1] not in domains:
+        print(f"error: failed to get domain '{command[1]}'", file=sys.stderr)
+        sys.exit(1)
+    print(f"Id:             1\\nName:           {command[1]}\\nUUID:           {domains[command[1]]}")
+    print("OS Type:        hvm\\nState:          " + ("shut off" if state.get("stopped") else "running"))
+elif command == ["list", "--all", "--uuid"]:
+    if state.get("listing_fails"):
+        sys.exit(1)
+    print("\\n".join(domains.values()) + "\\n")
+else:
+    sys.exit(64)
+"""
+
+FAKE_PS = """# Purpose: report the recorded command name for one fake VM process ID.
+import json
+import os
+import sys
+from pathlib import Path
+
+state = json.loads(Path(os.environ["FAKE_STATE"]).read_text())
+arguments = sys.argv[1:]
+if len(arguments) != 4 or arguments[0] != "-p" or arguments[2:] != ["-o", "comm="]:
+    sys.exit(64)
+comm = state.get("process_comm", {}).get(arguments[1])
+if comm is None or not state.get("vm_present"):
+    sys.exit(1)
+print(comm)
 """
 
 FAKE_KUBECTL = """# Purpose: simulate kubeconfig and live identity reads from private files.
@@ -195,6 +306,10 @@ class ClusterTests(unittest.TestCase):
             ("kubectl", FAKE_KUBECTL),
             ("otool", FAKE_OTOOL),
             ("krunkit", "# Purpose: represent the driver in PATH without starting it.\n"),
+            ("docker", FAKE_CONTAINERS),
+            ("podman", FAKE_CONTAINERS),
+            ("virsh", FAKE_VIRSH),
+            ("ps", FAKE_PS),
         ):
             tool = bin_dir / name
             tool.write_text(f"#!{sys.executable}\n{source}", encoding="utf-8")
@@ -1215,14 +1330,16 @@ class ClusterTests(unittest.TestCase):
         self.create()
         self.record_objects()
         self.update_state(objects={})
-        for driver in ("vfkit", "docker"):
+        # Delete can confirm docker container removal, but overwrite stays limited to krunkit.
+        docker = {"driver": "docker", "tool": "/bin/docker", "containers": [{"machine": "atlas-dev", "id": "a" * 64}]}
+        for driver, evidence in (("vfkit", {"driver": "vfkit", "pids": [12345]}), ("docker", docker)):
             with (
                 self.subTest(driver=driver),
-                patch.object(delete_safety, "machine_evidence", return_value={"driver": driver, "pids": None}),
+                patch.object(delete_safety, "machine_evidence", return_value=evidence),
             ):
                 status, blocked = self.cli("cluster", "--overwrite")
                 self.assertEqual((status, blocked["status"]), (2, "blocked"), blocked)
-                self.assertIn(f"Driver {driver} has no independent check", blocked["blockers"][0])
+                self.assertIn(f"Driver {driver} has no verified overwrite path", blocked["blockers"][0])
                 self.assertIsNone(blocked["overwrite"]["delete_command"])
                 status, refused = self.cli(
                     "cluster", "--overwrite", "--plan-id", blocked["plan_id"], "--execute"
@@ -1339,7 +1456,8 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual((status, plan["status"]), (0, "planned"), plan)
                 report = plan["overwrite"] if args[0] == "cluster" else plan
                 self.assertIn(prior.name, report["legacy_vm_removal"])
-                status, refused = self.cli(*args, "--plan-id", plan["plan_id"], "--execute")
+                confirm = ("--profile", "atlas-dev") if args[0] == "delete" else ()
+                status, refused = self.cli(*args, *confirm, "--plan-id", plan["plan_id"], "--execute")
                 self.assertEqual(status, 2, refused)
                 self.assertIn(confirmation, refused["error"])
         status, archived = self.execute_delete(plan, "archive", confirmation)
@@ -1692,9 +1810,10 @@ class ClusterTests(unittest.TestCase):
 
     # Inputs: reviewed plan, workspace-file mode, and extra flags. Outputs: exit status and report.
     # Purpose: execute exactly the reviewed deletion. Dependencies: the CLI boundary.
-    def execute_delete(self, planned, files, *extra):
+    def execute_delete(self, planned, files, *extra, profile="atlas-dev"):
         return self.cli(
-            "delete", "--workspace-files", files, *extra, "--plan-id", planned["plan_id"], "--execute"
+            "delete", "--workspace-files", files, *extra, "--profile", profile,
+            "--plan-id", planned["plan_id"], "--execute",
         )
 
     # Inputs: none. Outputs: live and recorded data for a healthy delete target.
@@ -1860,8 +1979,9 @@ class ClusterTests(unittest.TestCase):
                 self.assertEqual(self.count("delete"), 0)
                 self.assertEqual(read_json(self.workspace / "reports" / "cluster.json")["status"], "created")
 
-    # Inputs: namespaces and claims outside managed state. Outputs: blocked plan until accepted.
-    # Purpose: state unmanaged data loss and require explicit acceptance. Dependencies: fake list reads.
+    # Inputs: namespaces and claims outside managed state. Outputs: one plan that lists them, and
+    # execution only with explicit acceptance. Purpose: the profile name alone never accepts unmanaged
+    # data loss, and new data invalidates the acceptance. Dependencies: fake list reads.
     def test_unmanaged_data_requires_explicit_acceptance(self):
         self.create()
         self.record_delete_objects()
@@ -1872,11 +1992,14 @@ class ClusterTests(unittest.TestCase):
             "persistentvolumeclaims/atlas/data-postgres-0": {"uid": "pvc-pg"},
         })
         self.update_state(objects=objects)
-        status, blocked = self.plan_delete("archive")
-        self.assertEqual(status, 2, blocked)
-        self.assertIn("--include-unmanaged", blocked["blockers"][0])
+        status, planned = self.plan_delete("archive")
+        self.assertEqual((status, planned["status"]), (0, "planned"), planned)
         self.assertEqual(
-            blocked["data_loss"]["unmanaged"],
+            planned["confirmation"],
+            {"profile": "atlas-dev", "unmanaged_data_acceptance_required": True},
+        )
+        self.assertEqual(
+            planned["data_loss"]["unmanaged"],
             {
                 "namespaces": ["shop"],
                 "persistent_volume_claims": ["atlas/data-postgres-0", "shop/orders"],
@@ -1884,12 +2007,15 @@ class ClusterTests(unittest.TestCase):
                 "objects": [],
             },
         )
-        self.assertIn("atlas/data-postgres-0", blocked["data_loss"]["persistent_volume_claims"])
-        status, planned = self.plan_delete("archive", "--include-unmanaged")
-        self.assertEqual((status, planned["status"]), (0, "planned"), planned)
+        self.assertIn("atlas/data-postgres-0", planned["data_loss"]["persistent_volume_claims"])
+        # The single confirmation shown to the user names the profile and the unmanaged items.
+        summary = planned["summary"]
+        self.assertIn("unmanaged namespace shop", [item["item"] for item in summary["delete"]])
+        self.assertIn("the name alone does not accept it", " ".join(summary["notes"]))
+        self.assertIn("--profile atlas-dev --include-unmanaged --plan-id", summary["next"])
         status, refused = self.execute_delete(planned, "archive")
         self.assertEqual(status, 2)
-        self.assertIn("repeat them exactly", refused["error"])
+        self.assertIn("does not accept that loss", refused["error"])
         status, refused = self.execute_delete(planned, "keep", "--include-unmanaged")
         self.assertEqual(status, 2)
         self.assertIn("repeat them exactly", refused["error"])
@@ -1899,9 +2025,10 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("changed since review", refused["error"])
         self.assertEqual(self.count("delete"), 0)
-        _, planned = self.plan_delete("archive", "--include-unmanaged")
+        _, planned = self.plan_delete("archive")
         status, report = self.execute_delete(planned, "archive", "--include-unmanaged")
         self.assertEqual((status, report["status"]), (0, "deleted"), report)
+        self.assertEqual(report["confirmation"], {"profile": "atlas-dev", "unmanaged_data": True})
 
     # Inputs: a failed delete and residual kubeconfig records. Outputs: unchanged workspace files.
     # Purpose: change workspace files only after a confirmed, clean deletion. Dependencies: fake tools.
@@ -2008,18 +2135,16 @@ class ClusterTests(unittest.TestCase):
             "widgets.example.com/default/example": {"uid": "uid-widget"},
         })
         self.update_state(objects=objects)
-        status, blocked = self.plan_delete("keep")
-        self.assertEqual(status, 2, blocked)
-        self.assertIn("--include-unmanaged", blocked["blockers"][0])
-        unmanaged = blocked["data_loss"]["unmanaged"]
+        status, approved = self.plan_delete("keep")
+        self.assertEqual(status, 0, approved)
+        self.assertTrue(approved["confirmation"]["unmanaged_data_acceptance_required"])
+        unmanaged = approved["data_loss"]["unmanaged"]
         self.assertEqual(unmanaged["persistent_volume_claims"], ["atlas/user-claim"])
         self.assertEqual(unmanaged["persistent_volumes"], ["retained"])
         self.assertEqual(
             {entry["uid"] for entry in unmanaged["objects"]},
             {"uid-config", "uid-secret", "uid-widget"},
         )
-        status, approved = self.plan_delete("keep", "--include-unmanaged")
-        self.assertEqual(status, 0, approved)
         objects["persistentvolumeclaims/atlas/user-claim"]["uid"] = "uid-replacement"
         self.update_state(objects=objects)
         status, stale = self.execute_delete(approved, "keep", "--include-unmanaged")
@@ -2059,12 +2184,14 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(status, 0, planned)
         self.assertIn("persistentvolumeclaims atlas/db", planned["data_loss"]["managed_objects"])
         self.assertIn("persistentvolumes db-pv", planned["data_loss"]["managed_objects"])
+        self.assertFalse(planned["confirmation"]["unmanaged_data_acceptance_required"])
         objects["persistentvolumeclaims/atlas/db"]["ownerReferences"][0]["uid"] = "stale"
         self.update_state(objects=objects)
-        status, blocked = self.plan_delete("keep")
-        self.assertEqual(status, 2, blocked)
-        self.assertEqual(blocked["data_loss"]["unmanaged"]["persistent_volume_claims"], ["atlas/db"])
-        self.assertEqual(blocked["data_loss"]["unmanaged"]["persistent_volumes"], ["db-pv"])
+        status, listed = self.plan_delete("keep")
+        self.assertEqual(status, 0, listed)
+        self.assertTrue(listed["confirmation"]["unmanaged_data_acceptance_required"])
+        self.assertEqual(listed["data_loss"]["unmanaged"]["persistent_volume_claims"], ["atlas/db"])
+        self.assertEqual(listed["data_loss"]["unmanaged"]["persistent_volumes"], ["db-pv"])
 
     # Inputs: failed discovery or denied list access. Outputs: blocked deletion even with consent.
     # Purpose: avoid treating an unreadable inventory as empty. Dependencies: fake API.
@@ -2073,7 +2200,7 @@ class ClusterTests(unittest.TestCase):
         for failure in ("incomplete_discovery", "secret_api_denied"):
             with self.subTest(failure=failure):
                 self.update_state(**{failure: True})
-                status, blocked = self.plan_delete("keep", "--include-unmanaged")
+                status, blocked = self.plan_delete("keep")
                 self.assertEqual(status, 2, blocked)
                 self.assertIn("complete", blocked["blockers"][0])
                 self.update_state(**{failure: False})
@@ -2089,9 +2216,10 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(status, 0, planned)
         status, result = self.execute_delete(planned, "purge")
         self.assertEqual(status, 2, result)
-        self.assertIn("VM removal could not be confirmed", result["error"])
+        self.assertIn("removal could not be confirmed: krunkit process 12345 still exists", result["error"])
         report = read_json(self.workspace / "reports" / "cluster-delete.json")
         self.assertEqual((report["status"], report["deletion"]), ("uncertain", "uncertain"))
+        self.assertFalse(report["machine_check"]["removed"])
         self.assertTrue((self.workspace / "state" / "00-bootstrap.tfstate").exists())
         status, refused = self.plan_delete("purge")
         self.assertEqual(status, 2, refused)
@@ -2127,14 +2255,14 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(self.count("delete"), 0)
         self.assertTrue((self.workspace / "state" / "00-bootstrap.tfstate").exists())
 
-    # Inputs: profiles on drivers without independent exit evidence. Outputs: blocked plans for
-    # every workspace mode and no delete or identity request. Purpose: stop unconfirmable deletes at
-    # planning, before `minikube delete` runs. Dependencies: fake tools.
+    # Inputs: profile records naming drivers this skill cannot create or check. Outputs: blocked plans
+    # for every workspace mode and no delete or identity request. Purpose: stop unconfirmable deletes
+    # at planning, before `minikube delete` runs. Dependencies: fake tools.
     def test_unsupported_driver_delete_is_blocked_before_any_command(self):
         self.create()
         self.record_delete_objects()
         before = len(self.calls())
-        for driver in ("vfkit", "docker", "qemu2"):
+        for driver in ("hyperkit", "virtualbox", "none"):
             for files in ("keep", "archive", "purge"):
                 with (
                     self.subTest(driver=driver, files=files),
@@ -2233,12 +2361,233 @@ class ClusterTests(unittest.TestCase):
             with self.subTest(key=key):
                 other = {"cluster": "other-cluster", "user": "other-user", key: "atlas-dev"}
                 self.update_state(contexts=["atlas-dev", "other"], context_refs={"other": other})
-                status, blocked = self.plan_delete("keep", "--include-unmanaged")
+                status, blocked = self.plan_delete("keep")
                 self.assertEqual(status, 2, blocked)
                 self.assertIn("Other kubeconfig contexts use profile entries: other", blocked["blockers"])
         status, stale = self.execute_delete(planned, "keep")
         self.assertEqual(status, 2, stale)
         self.assertIn("changed since review", stale["error"])
+        self.assertEqual(self.count("delete"), 0)
+
+    # Inputs: driver, optional VM command name, and fake-tool state. Outputs: creation report.
+    # Purpose: create a profile whose records carry native machine identities, then read those
+    # identities through the fake driver tools instead of the patched evidence. Dependencies: fake tools.
+    def create_native(self, driver, comm=None, **state):
+        self.update_state(machine_records=True, **({"comm": comm} if comm else {}), **state)
+        self.write_config(cluster={"create": {"driver": driver}})
+        _, planned = self.cli("cluster")
+        with patch.object(runtime, "_api_peers", return_value=set()):
+            status, report = self.cli("cluster", "--plan-id", planned["plan_id"], "--execute")
+        self.assertEqual((status, report["status"]), (0, "created"), report)
+        # Subtests rerun setUp, which stacks evidence mocks; patch the real reader over all of them.
+        native = patch.object(delete_safety, "machine_evidence", REAL_MACHINE_EVIDENCE)
+        native.start()
+        self.addCleanup(native.stop)
+        self.record_delete_objects()
+        return report
+
+    # Inputs: CLI arguments after the workspace. Outputs: exit status and decoded report.
+    # Purpose: run the user-side delete entry without a configuration file. Dependencies: platform.main.
+    def cli_saved(self, *arguments):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = CLI.main(["--workspace", str(self.workspace), *arguments])
+        return status, json.loads(stdout.getvalue() or stderr.getvalue())
+
+    # Inputs: none. Outputs: machine directories the fake start recorded. Dependencies: fake state.
+    def machine_dirs(self):
+        home = self.root / "minikube-home" / ".minikube" / "machines"
+        return [home / name for name in json.loads(self.state.read_text()).get("machines", [])]
+
+    # Inputs: docker and podman profiles. Outputs: a verified deletion from a plan that names only the
+    # profile. Purpose: the user never supplies driver, runtime, or config; the profile record selects
+    # the container check, and a wrong confirmation runs nothing. Dependencies: fake container CLIs.
+    def test_container_driver_delete_needs_only_the_profile_name(self):
+        for driver in ("docker", "podman"):
+            with self.subTest(driver=driver):
+                self.setUp()
+                self.create_native(driver)
+                ids = json.loads(self.state.read_text())["containers"]
+                status, planned = self.cli_saved("delete")
+                self.assertEqual((status, planned["status"]), (0, "planned"), planned)
+                self.assertEqual((planned["workspace_files"], planned["driver"]), ("keep", driver))
+                self.assertEqual(
+                    planned["machine_evidence"]["containers"],
+                    [{"machine": machine, "id": ids[machine]} for machine in ("atlas-dev", "atlas-dev-m02", "atlas-dev-m03")],
+                )
+                self.assertIn("container ID", planned["removal_check"])
+                self.assertEqual(planned["confirmation"], {"profile": "atlas-dev", "unmanaged_data_acceptance_required": False})
+                next_command = planned["summary"]["next"]
+                self.assertIn("delete --workspace-files keep --profile atlas-dev --plan-id", next_command)
+                for absent in ("--config", "--driver", "--container-runtime", "--include-unmanaged"):
+                    self.assertNotIn(absent, next_command)
+                status, refused = self.cli_saved(
+                    "delete", "--profile", "atlas-prod", "--plan-id", planned["plan_id"], "--execute"
+                )
+                self.assertEqual(status, 2, refused)
+                self.assertIn("created profile 'atlas-dev', not 'atlas-prod'", refused["error"])
+                status, refused = self.cli_saved(
+                    "delete", "--profile", "Atlas-Dev", "--plan-id", planned["plan_id"], "--execute"
+                )
+                self.assertEqual(status, 2, refused)
+                self.assertEqual(self.count("delete"), 0)
+                status, report = self.cli_saved(
+                    "delete", "--profile", "atlas-dev", "--plan-id", planned["plan_id"], "--execute"
+                )
+                self.assertEqual((status, report["status"], report["deletion"]), (0, "deleted", "completed"), report)
+                self.assertEqual(report["machine_check"], {"removed": True, "reason": f"Every recorded {driver} container is gone."})
+                self.assertEqual(report["confirmation"], {"profile": "atlas-dev", "unmanaged_data": False})
+                # Listings run only after `minikube delete`: the removal check and the recheck before
+                # workspace handling. Planning uses inspect only.
+                calls = self.calls()
+                deleted_at = next(index for index, call in enumerate(calls) if call["argv"][:1] == ["delete"])
+                listings = [index for index, call in enumerate(calls) if call["tool"] == driver and call["argv"][0] == "ps"]
+                self.assertEqual(len(listings), 2)
+                self.assertTrue(all(index > deleted_at for index in listings))
+                self.assertFalse(any(path.exists() for path in self.machine_dirs()))
+                self.assertEqual(read_json(self.workspace / "reports" / "cluster.json")["status"], "deleted")
+                self.assertTrue((self.workspace / "state" / "00-bootstrap.tfstate").exists())
+
+    # Inputs: vfkit, qemu2, and kvm2 profiles. Outputs: verified deletions. Purpose: cover the PID-file
+    # and libvirt checks the profile records select, including Linux's truncated QEMU command name.
+    # Dependencies: fake ps, virsh, and Minikube.
+    def test_vm_drivers_delete_after_native_exit_checks(self):
+        for driver, comm in (("vfkit", "/opt/homebrew/bin/vfkit"), ("qemu2", "qemu-system-aar"), ("kvm2", None)):
+            with self.subTest(driver=driver):
+                self.setUp()
+                self.create_native(driver, comm)
+                status, planned = self.plan_delete("archive")
+                self.assertEqual((status, planned["driver"]), (0, driver), planned)
+                evidence = planned["machine_evidence"]
+                if driver == "kvm2":
+                    self.assertEqual(evidence["connection"], "qemu:///system")
+                    self.assertEqual(len(evidence["domains"]), 3)
+                else:
+                    self.assertEqual(evidence["pids"], [40000, 40001, 40002])
+                status, report = self.execute_delete(planned, "archive")
+                self.assertEqual((status, report["deletion"]), (0, "completed"), report)
+                self.assertTrue(report["machine_check"]["removed"])
+                self.assertTrue((Path(report["archive"]) / "state" / "00-bootstrap.tfstate").is_file())
+                if driver == "kvm2":
+                    virsh = [call for call in self.calls() if call["tool"] == "virsh"]
+                    self.assertTrue(virsh and all(call["lc_all"] == "C" for call in virsh))
+                    self.assertIn(["-c", "qemu:///system", "list", "--all", "--uuid"], [call["argv"] for call in virsh])
+
+    # Inputs: native identities that change after review while the cluster identity stays the same.
+    # Outputs: stale-plan refusal without `minikube delete`. Purpose: a same-name replacement
+    # invalidates the approval. Dependencies: fake driver state.
+    def test_replaced_machines_invalidate_an_approved_delete(self):
+        for driver, field in (("docker", "containers"), ("kvm2", "domains"), ("vfkit", "process_comm")):
+            with self.subTest(driver=driver):
+                self.setUp()
+                self.create_native(driver)
+                _, planned = self.plan_delete("keep")
+                state = json.loads(self.state.read_text())
+                if field == "process_comm":
+                    for machine in self.machine_dirs():
+                        pid = int((machine / "vfkit.pid").read_text()) + 100
+                        (machine / "vfkit.pid").write_text(str(pid))
+                        state["process_comm"][str(pid)] = "/usr/local/bin/vfkit"
+                else:
+                    # Shift every hex digit: a new, well-formed ID for the same machine name.
+                    shift = str.maketrans("0123456789abcdef", "123456789abcdef0")
+                    state[field] = {machine: value.translate(shift) for machine, value in state[field].items()}
+                self.state.write_text(json.dumps(state), encoding="utf-8")
+                status, stale = self.execute_delete(planned, "keep")
+                self.assertEqual(status, 2, stale)
+                self.assertIn("changed since review", stale["error"])
+                self.assertEqual(self.count("delete"), 0)
+                self.assertEqual(read_json(self.workspace / "reports" / "cluster.json")["status"], "created")
+
+    # Inputs: `minikube delete` exits 0 but the container, domain, or process remains, or the native
+    # listing cannot be read. Outputs: uncertain result, kept workspace, and blocked cleanup until the
+    # evidence clears. Dependencies: fake driver tools.
+    def test_successful_minikube_delete_without_native_removal_is_uncertain(self):
+        cases = (
+            ("docker", "retain_vm", "docker container"),
+            ("docker", "listing_fails", "Cannot list every docker container"),
+            ("kvm2", "retain_vm", "libvirt domain"),
+            ("kvm2", "listing_fails", "Cannot list every libvirt domain"),
+            ("qemu2", "retain_vm", "qemu2 process 40000"),
+        )
+        for driver, flag, reason in cases:
+            with self.subTest(driver=driver, flag=flag):
+                self.setUp()
+                self.create_native(driver, "qemu-system-x86" if driver == "qemu2" else None)
+                _, planned = self.plan_delete("purge")
+                self.update_state(**{flag: True})
+                status, result = self.execute_delete(planned, "purge")
+                self.assertEqual(status, 2, result)
+                self.assertIn("VM or container removal could not be confirmed", result["error"])
+                self.assertIn(reason, result["error"])
+                self.assertEqual(self.count("delete"), 1)
+                report = read_json(self.workspace / "reports" / "cluster-delete.json")
+                self.assertEqual((report["status"], report["deletion"]), ("uncertain", "uncertain"))
+                self.assertFalse(report["machine_check"]["removed"])
+                self.assertEqual(read_json(self.workspace / "reports" / "cluster.json")["status"], "created")
+                self.assertTrue((self.workspace / "credentials").is_dir())
+                status, blocked = self.plan_delete("purge")
+                self.assertEqual(status, 2, blocked)
+                self.assertIn("unconfirmed VM removal", " ".join(blocked["blockers"]))
+                self.update_state(retain_vm=False, listing_fails=False, vm_present=False)
+                status, cleared = self.plan_delete("purge")
+                self.assertEqual((status, cleared["action"]), (0, "already-absent"), cleared)
+
+    # Inputs: a profile record whose driver differs from the one this workspace created it with.
+    # Outputs: blocked plan with no identity read or delete. Dependencies: fake tools.
+    def test_profile_driver_that_differs_from_creation_blocks_delete(self):
+        self.write_config(cluster={"create": {"driver": "docker"}})
+        _, planned = self.cli("cluster")
+        with patch.object(runtime, "_api_peers", return_value=set()):
+            self.cli("cluster", "--plan-id", planned["plan_id"], "--execute")
+        status, blocked = self.plan_delete("keep")
+        self.assertEqual((status, blocked["status"]), (2, "blocked"), blocked)
+        self.assertIn("records driver krunkit, but this workspace created it with driver docker", blocked["blockers"][0])
+        self.assertIsNone(blocked["delete_command"])
+        self.assertEqual(self.count("delete"), 0)
+
+    # Inputs: an ambient MINIKUBE_HOME that differs from the creation record. Outputs: plan and
+    # deletion in the recorded home. Purpose: never follow an unrelated home. Dependencies: fake tools.
+    def test_delete_uses_the_recorded_minikube_home(self):
+        self.create()
+        recorded = str(self.root / "minikube-home" / ".minikube")
+        with patch.dict(os.environ, {"MINIKUBE_HOME": str(self.root / "other-home")}):
+            status, planned = self.plan_delete("keep")
+            self.assertEqual(status, 0, planned)
+            self.assertEqual((planned["minikube_home"], planned["minikube_home_source"]), (recorded, "creation-plan"))
+            self.assertIn(f"MINIKUBE_HOME={recorded}", planned["delete_command"])
+            status, report = self.execute_delete(planned, "keep")
+        self.assertEqual((status, report["deletion"]), (0, "completed"), report)
+        deletes = [call for call in self.calls() if call["argv"][:1] == ["delete"]]
+        self.assertEqual([call["home"] for call in deletes], [recorded])
+
+    # Inputs: entry points without a saved configuration, profile confirmation, or execution.
+    # Outputs: specific refusals before any tool runs. Dependencies: the CLI boundary.
+    def test_delete_entry_requires_a_located_workspace_and_confirmation(self):
+        self.workspace.mkdir(mode=0o700)
+        status, refused = self.cli_saved("delete")
+        self.assertEqual(status, 2, refused)
+        self.assertIn("has no saved configuration", refused["error"])
+        self.assertEqual(self.calls(), [])
+        for arguments in (
+            ("inspect",),
+            ("delete", "--plan-id", "a" * 64, "--execute"),
+            ("delete", "--include-unmanaged"),
+        ):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    CLI.main(["--workspace", str(self.workspace), *arguments])
+        self.create()
+        status, refused = self.cli_saved("delete", "--profile", "atlas-prod")
+        self.assertEqual(status, 2, refused)
+        self.assertIn("created profile 'atlas-dev', not 'atlas-prod'", refused["error"])
+        status, planned = self.cli_saved("delete", "--profile", "atlas-dev")
+        self.assertEqual((status, planned["status"]), (0, "planned"), planned)
+        status, refused = self.cli_saved(
+            "delete", "--profile", "atlas-dev", "--include-unmanaged", "--plan-id", planned["plan_id"], "--execute"
+        )
+        self.assertEqual(status, 2, refused)
+        self.assertIn("lists no unmanaged data", refused["error"])
         self.assertEqual(self.count("delete"), 0)
 
 
@@ -2257,7 +2606,7 @@ class DeleteSafetyTests(unittest.TestCase):
                 folder = home / "machines" / machine
                 folder.mkdir(parents=True)
                 (folder / "krunkit.pid").write_text(str(pid))
-            with patch.object(delete_safety, "_krunkit_process", return_value=True) as native:
+            with patch.object(delete_safety, "_driver_process", return_value=True) as native:
                 evidence = delete_safety.machine_evidence(home, "atlas")
             self.assertEqual(evidence, {"driver": "krunkit", "pids": [12345, 12346]})
             self.assertEqual([call.args[0] for call in native.call_args_list], [12345, 12346])
@@ -2266,6 +2615,70 @@ class DeleteSafetyTests(unittest.TestCase):
             with patch.object(delete_safety, "_process_exists", return_value=False):
                 self.assertTrue(delete_safety.machines_removed(evidence))
             self.assertFalse(delete_safety.machines_removed({"driver": "vfkit", "pids": None}))
+
+    # Inputs: synthetic profile records and driver command output. Outputs: refusals for evidence that
+    # cannot identify a running Minikube machine. Purpose: report a specific reason instead of
+    # guessing. Dependencies: mocked command runner.
+    def test_native_evidence_rejects_unverifiable_machines(self):
+        def completed(stdout="", returncode=0):
+            return subprocess.CompletedProcess([], returncode, stdout, "")
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            profile = home / "profiles" / "atlas"
+            profile.mkdir(parents=True, mode=0o700)
+            node = {"Id": "a" * 64, "State": {"Running": True}, "Config": {"Labels": {"name.minikube.sigs.k8s.io": "atlas"}}}
+            cases = [
+                ({"Driver": "docker"}, completed(json.dumps([{**node, "State": {"Running": False}}])), "not a running Minikube node"),
+                ({"Driver": "docker"}, completed(json.dumps([{**node, "Config": {"Labels": {}}}])), "not a running Minikube node"),
+                ({"Driver": "podman"}, completed(json.dumps([{**node, "Id": "short"}])), "container ID"),
+                ({"Driver": "podman"}, completed(returncode=125), "Cannot inspect"),
+                ({"Driver": "kvm2", "KVMQemuURI": "qemu+ssh://host/system"}, completed(), "not a local"),
+                ({"Driver": "kvm2"}, completed("Name: atlas\nUUID: 1\nState: running"), "libvirt domain"),
+                ({"Driver": "kvm2"}, completed("Name: atlas\nUUID: " + "0" * 8 + "-0000-0000-0000-" + "0" * 12 + "\nState: shut off"), "not running"),
+                ({"Driver": "qemu2"}, completed("/usr/bin/bash"), "Cannot verify the running qemu2 process"),
+            ]
+            (home / "machines" / "atlas").mkdir(parents=True)
+            (home / "machines" / "atlas" / "qemu.pid").write_text("4242")
+            for record, output, message in cases:
+                with self.subTest(record=record, message=message):
+                    write_json(profile / "config.json", {**record, "Nodes": [{"Name": ""}]})
+                    with (
+                        patch.object(delete_safety, "run", return_value=output),
+                        patch.object(delete_safety, "_process_exists", return_value=True),
+                        patch.object(delete_safety.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                        self.assertRaisesRegex(RuntimeError, message),
+                    ):
+                        delete_safety.machine_evidence(home, "atlas")
+            write_json(profile / "config.json", {"Driver": "hyperkit", "Nodes": [{"Name": ""}]})
+            unsupported = delete_safety.machine_evidence(home, "atlas")
+            self.assertFalse(delete_safety.confirmable(unsupported))
+            self.assertEqual(delete_safety.removal(unsupported)[0], False)
+
+    # Inputs: saved container and domain evidence with malformed or failing listings. Outputs:
+    # uncertain removal with a reason. Dependencies: mocked command runner.
+    def test_native_removal_stays_uncertain_without_a_complete_listing(self):
+        container = {"driver": "docker", "tool": "/usr/bin/docker", "containers": [{"machine": "atlas", "id": "a" * 64}]}
+        domain = {"driver": "kvm2", "tool": "/usr/bin/virsh", "connection": "qemu:///system",
+                  "domains": [{"machine": "atlas", "uuid": "0" * 8 + "-0000-0000-0000-" + "0" * 12}]}
+        for evidence, stdout, returncode, removed in (
+            (container, "", 0, True),
+            (container, "b" * 64 + "\n", 0, True),
+            (container, "a" * 64 + "\n", 0, False),
+            (container, "WARNING: something\n", 0, False),
+            (container, "", 1, False),
+            (domain, "\n", 0, True),
+            (domain, domain["domains"][0]["uuid"] + "\n", 0, False),
+        ):
+            with (
+                self.subTest(driver=evidence["driver"], stdout=stdout, returncode=returncode),
+                patch.object(delete_safety, "run", return_value=subprocess.CompletedProcess([], returncode, stdout, "")),
+            ):
+                self.assertEqual(delete_safety.removal(evidence)[0], removed)
+        with patch.object(delete_safety, "run", side_effect=RuntimeError("Command timed out")):
+            self.assertEqual(delete_safety.removal(container), (False, "Cannot list every docker container to confirm removal."))
+        self.assertEqual(delete_safety.evidence_ids(delete_safety.without(container, ["a" * 64])), [])
+        self.assertEqual(delete_safety.evidence_ids({"pids": [5]}), [5])
 
 
 class SecretMetadataTests(unittest.TestCase):
