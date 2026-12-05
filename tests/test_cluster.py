@@ -2473,6 +2473,10 @@ class ClusterTests(unittest.TestCase):
     # Purpose: create a profile whose records carry native machine identities, then read those
     # identities through the fake driver tools instead of the patched evidence. Dependencies: fake tools.
     def create_native(self, driver, comm=None, **state):
+        if driver == "podman" and "store_key" not in state:
+            # Minikube uses `sudo -n podman` (the rootful store) on Linux and plain podman elsewhere,
+            # so the fake profile lives where the host's rule looks.
+            state["store_key"] = "rootful" if delete_safety.sys.platform.startswith("linux") else "rootless"
         self.update_state(machine_records=True, **({"comm": comm} if comm else {}), **state)
         self.write_config(cluster={"create": {"driver": driver}})
         _, planned = self.cli("cluster")
