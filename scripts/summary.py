@@ -6,6 +6,8 @@ import shlex
 # Text shown when a step cannot delete anything by design, so reviewers never infer it from silence.
 NEVER_DELETES = "none; this step never deletes resources"
 VALUE_CHARS = 80
+# Unmanaged objects shown individually in a delete confirmation before pointing at the JSON inventory.
+UNMANAGED_LISTED = 25
 
 
 # Inputs: resource, namespace and name. Outputs: display label. Purpose: one object naming style.
@@ -37,13 +39,16 @@ def _target(identity):
 # Inputs: parsed CLI arguments and extra arguments. Outputs: a full platform.py command line.
 # Purpose: show the exact next command with the reviewed options. Dependencies: shlex.
 def _command(args, *extra):
-    prefix = ["python3", "-B", "scripts/platform.py", "--config", str(args.config)]
+    prefix = ["python3", "-B", "scripts/platform.py"]
+    # delete may run from the workspace's saved configuration without --config.
+    if args.config is not None:
+        prefix += ["--config", str(args.config)]
     return shlex.join(prefix + ["--workspace", str(args.workspace), *map(str, extra)])
 
 
-# Inputs: parsed CLI arguments. Outputs: the action's option list without plan/execute flags.
-# Purpose: repeat the reviewed options exactly when executing a plan. Dependencies: argparse names.
-def _options(args):
+# Inputs: parsed CLI arguments and the action's report. Outputs: the option list without plan/execute
+# flags. Purpose: repeat the reviewed options exactly when executing a plan. Dependencies: argparse names.
+def _options(args, report=None):
     action = args.action
     options = [action]
     if action == "cluster":
@@ -51,8 +56,13 @@ def _options(args):
         options += ["--confirm-legacy-vm-removal"] * args.confirm_legacy_vm_removal
     elif action == "delete":
         options += ["--workspace-files", args.workspace_files]
-        options += ["--include-unmanaged"] * args.include_unmanaged
         options += ["--confirm-legacy-vm-removal"] * args.confirm_legacy_vm_removal
+        # Execution carries the user's single confirmation: the profile name and, only when the
+        # plan lists unmanaged data, its explicit acceptance.
+        report = report or {}
+        confirmation = report.get("confirmation") or {}
+        options += ["--profile", confirmation.get("profile") or report.get("profile")]
+        options += ["--include-unmanaged"] * bool(confirmation.get("unmanaged_data_acceptance_required"))
     elif action in {"prerequisites", "acceptance"}:
         options += ["--component", args.component]
     elif action == "apply":
@@ -167,6 +177,8 @@ def _delete(summary, args, report):
              "already-absent": "absent"}.get(action, "not verified")
     _add(summary, "current", f"Minikube profile {profile}", state)
     _add(summary, "current", "Minikube home", report.get("minikube_home"))
+    if report.get("driver"):
+        _add(summary, "current", "driver (from the profile record)", report["driver"])
     identity = report.get("identity")
     if identity and "recorded" in identity:
         _add(
@@ -187,8 +199,24 @@ def _delete(summary, args, report):
     unmanaged = loss.get("unmanaged") or {}
     for namespace in unmanaged.get("namespaces", []):
         _add(summary, "delete", f"unmanaged namespace {namespace}", "not managed by this environment")
-    if unmanaged.get("objects"):
-        _add(summary, "delete", "other unmanaged objects", f"{len(unmanaged['objects'])} object(s)")
+    for claim in unmanaged.get("persistent_volume_claims", []):
+        _add(summary, "delete", f"unmanaged PersistentVolumeClaim {claim}", "not managed by this environment")
+    for volume in unmanaged.get("persistent_volumes", []):
+        _add(summary, "delete", f"unmanaged PersistentVolume {volume}", "not managed by this environment")
+    # Ordinary unmanaged objects are listed by identity; a long list points at the exact inventory.
+    objects = unmanaged.get("objects") or []
+    for item in objects[:UNMANAGED_LISTED]:
+        place = f"{item['namespace']}/" if item.get("namespace") else ""
+        _add(summary, "delete", f"unmanaged {item['resource']} {place}{item['name']}", f"uid {item['uid']}")
+    if len(objects) > UNMANAGED_LISTED:
+        _add(
+            summary, "delete", f"{len(objects) - UNMANAGED_LISTED} more unmanaged object(s)",
+            f"see snapshot.data_loss.unmanaged.objects in {report.get('review')}",
+        )
+    if loss:
+        summary["notes"].append(
+            f"Exact data-loss inventory with UIDs: snapshot.data_loss in {report.get('review')}."
+        )
     files = report.get("workspace_files")
     handling = {
         "keep": ("workspace files", "kept; creation report becomes deleted"),
@@ -200,6 +228,20 @@ def _delete(summary, args, report):
         _add(summary, target, *handling)
     if report.get("effects"):
         summary["notes"].append(report["effects"])
+    if report.get("removal_check"):
+        summary["notes"].append("After deletion: " + report["removal_check"])
+    confirmation = report.get("confirmation") or {}
+    if report.get("requires_execute") and confirmation.get("profile"):
+        text = f"To authorize, the user confirms the profile name {confirmation['profile']}"
+        statements = confirmation.get("operator_confirms") or []
+        if statements:
+            text += ", which also affirms: " + " ".join(statements)
+        if confirmation.get("unmanaged_data_acceptance_required"):
+            text += (
+                " and explicitly accepts the loss of the unmanaged data listed above; the name "
+                "alone does not accept it"
+            )
+        summary["notes"].append(text + ".")
     if report.get("delete_command"):
         summary["notes"].append("Delete command: " + shlex.join(report["delete_command"]))
 
@@ -387,7 +429,7 @@ def _next(args, report, summary):
         return _command(args, "credentials", "--component", args.component, mode) + note
     if report.get("requires_execute") and plan_id:
         return (
-            _command(args, *_options(args), "--plan-id", plan_id, "--execute")
+            _command(args, *_options(args, report), "--plan-id", plan_id, "--execute")
             + "  (needs your authorization)"
         )
     return None

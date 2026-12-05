@@ -92,10 +92,12 @@ class SummaryTests(unittest.TestCase):
                 "unmanaged": {"namespaces": ["scratch"], "objects": []},
             },
             "effects": "All data on the profile is lost.",
+            "confirmation": {"profile": "atlas-dev", "unmanaged_data_acceptance_required": True},
             "blockers": [],
             "requires_execute": True,
         }
-        options = args("delete", workspace_files="purge", include_unmanaged=True)
+        # The plan ran without a config file or profile; the next command adds both confirmations.
+        options = args("delete", workspace_files="purge", config=None)
         result = summary.summarize(options, report)
         deleted = [entry["item"] for entry in result["delete"]]
         self.assertEqual(deleted, [
@@ -107,8 +109,43 @@ class SummaryTests(unittest.TestCase):
             "workspace files written by this skill",
         ])
         self.assertEqual(result["add"], [])
-        self.assertIn("--workspace-files purge --include-unmanaged --plan-id", result["next"])
+        self.assertIn(
+            "--workspace /private/ws delete --workspace-files purge --profile atlas-dev "
+            "--include-unmanaged --plan-id",
+            result["next"],
+        )
+        self.assertNotIn("--config", result["next"])
         self.assertTrue(result["next"].endswith("--execute  (needs your authorization)"))
+        self.assertIn("the name alone does not accept it", " ".join(result["notes"]))
+        report["confirmation"]["unmanaged_data_acceptance_required"] = False
+        result = summary.summarize(options, report)
+        self.assertNotIn("--include-unmanaged", result["next"])
+
+    # Inputs: none. Outputs: assertions. Purpose: the delete confirmation names each ordinary unmanaged
+    # object with its UID, points a long list and the full inventory at the exact JSON, and shows the
+    # operator statements the name confirmation affirms. Dependencies: summarize.
+    def test_delete_confirmation_lists_unmanaged_identities(self):
+        objects = [
+            {"resource": "configmaps", "namespace": "default", "name": f"note-{index}", "uid": f"u-{index}"}
+            for index in range(summary.UNMANAGED_LISTED + 2)
+        ]
+        report = {
+            "status": "planned", "plan_id": "c" * 64, "review": "/private/ws/plans/cluster-delete/c.json",
+            "profile": "atlas-dev", "action": "delete", "workspace_files": "keep",
+            "data_loss": {"managed_objects": [], "persistent_volume_claims": [], "objects": objects,
+                          "unmanaged": {"namespaces": [], "objects": objects}},
+            "confirmation": {"profile": "atlas-dev", "unmanaged_data_acceptance_required": True,
+                             "operator_confirms": ["No other tool touches profile atlas-dev."]},
+            "blockers": [], "requires_execute": True,
+        }
+        result = summary.summarize(args("delete", workspace_files="keep"), report)
+        items = {entry["item"]: entry["detail"] for entry in result["delete"]}
+        self.assertEqual(items["unmanaged configmaps default/note-0"], "uid u-0")
+        self.assertNotIn(f"unmanaged configmaps default/note-{summary.UNMANAGED_LISTED}", items)
+        self.assertIn("snapshot.data_loss.unmanaged.objects in /private/ws/plans/cluster-delete/c.json", items["2 more unmanaged object(s)"])
+        notes = " ".join(result["notes"])
+        self.assertIn("Exact data-loss inventory with UIDs: snapshot.data_loss in /private/ws/plans/cluster-delete/c.json", notes)
+        self.assertIn("which also affirms: No other tool touches profile atlas-dev.", notes)
 
     # Inputs: none. Outputs: assertions. Purpose: an overwrite plan shows drift, the deleted profile,
     # the archived workspace and the replacement. Dependencies: summarize.

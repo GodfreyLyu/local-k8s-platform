@@ -144,7 +144,8 @@ def connection_contract(config):
 # Dependencies: argparse; configuration contents are validated by load_config.
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True, type=Path)
+    config_help = "Configuration file. delete may omit it to reuse the workspace's saved configuration."
+    parser.add_argument("--config", type=Path, help=config_help)
     parser.add_argument("--workspace", required=True, type=Path)
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("configure", "inspect", "verify"):
@@ -156,8 +157,11 @@ def arguments(argv=None):
     legacy_removal_help = "Confirm independent host verification for earlier overwrite attempts without PID records."
     cluster.add_argument("--confirm-legacy-vm-removal", action="store_true", help=legacy_removal_help)
     delete = actions.add_parser("delete")
-    delete.add_argument("--workspace-files", required=True, choices=("keep", "archive", "purge"))
-    delete.add_argument("--include-unmanaged", action="store_true")
+    delete.add_argument("--workspace-files", default="keep", choices=("keep", "archive", "purge"))
+    profile_help = "Profile to delete. Optional for planning; required with --execute as the user's confirmation."
+    delete.add_argument("--profile", help=profile_help)
+    unmanaged_help = "With --execute: accept the unmanaged data loss that the reviewed plan lists."
+    delete.add_argument("--include-unmanaged", action="store_true", help=unmanaged_help)
     delete.add_argument("--confirm-legacy-vm-removal", action="store_true", help=legacy_removal_help)
     delete.add_argument("--plan-id")
     delete.add_argument("--execute", action="store_true")
@@ -198,6 +202,13 @@ def arguments(argv=None):
     restore.add_argument("--plan-id")
     restore.add_argument("--execute", action="store_true")
     args = parser.parse_args(argv)
+    if args.config is None and args.action != "delete":
+        parser.error(f"{args.action} requires --config")
+    if args.action == "delete":
+        if args.execute and not args.profile:
+            parser.error("delete --execute requires --profile with the name the user confirmed")
+        if args.include_unmanaged and not args.execute:
+            parser.error("--include-unmanaged accepts a reviewed plan's unmanaged data; use it with --execute")
     if args.action == "cluster" and args.confirm_legacy_vm_removal and not args.overwrite:
         parser.error("--confirm-legacy-vm-removal requires cluster --overwrite")
     if args.action == "delete" and args.confirm_legacy_vm_removal and args.workspace_files != "archive":
@@ -240,12 +251,23 @@ def contacts_cluster(args):
 def main(argv=None):
     try:
         args = arguments(argv)
-        config = load_config(args.config)
         if args.workspace.is_symlink():
             raise ValueError("Workspace cannot be a symbolic link")
         workspace = args.workspace.expanduser().resolve()
         if workspace == ROOT or ROOT.is_relative_to(workspace) or workspace.is_relative_to(ROOT):
             raise ValueError("Workspace must be outside the installed skill and cannot contain it")
+        if args.config is None:
+            # delete reuses the resolved configuration this workspace saved, so the user names only
+            # the profile. configure() still compares it with the workspace binding.
+            saved = workspace / "environment.json"
+            if saved.is_symlink() or not saved.is_file():
+                raise ValueError(
+                    f"Workspace {workspace} has no saved configuration, so it cannot locate a "
+                    "created profile; choose the workspace that created it or pass --config"
+                )
+            config = load_config(saved)
+        else:
+            config = load_config(args.config)
         if args.action in {"plan", "apply"} and args.stage not in config["derived"]["stages"]:
             raise ValueError("Stage is not enabled by this configuration")
         if args.action == "credentials" and args.component != "all" and not config[args.component]["enabled"]:
@@ -265,6 +287,13 @@ def main(argv=None):
         if args.action in {"cluster", "delete"} and config["cluster"]["mode"] != "create":
             raise ValueError(
                 f"The {args.action} action requires cluster.mode=create and an explicit cluster.name"
+            )
+        if args.action == "delete" and args.profile is not None and args.profile != config["cluster"]["name"]:
+            # A wrong name never selects another target; this workspace locates exactly one profile.
+            raise ValueError(
+                f"Workspace {workspace} created profile {config['cluster']['name']!r}, not "
+                f"{args.profile!r}; minikube delete was not run. Choose the workspace that created "
+                f"{args.profile!r} or confirm the listed profile."
             )
         if args.action == "backup":
             from recovery import backup_root as resolve_backup_root
@@ -309,6 +338,7 @@ def main(argv=None):
                     args.execute,
                     include_unmanaged=args.include_unmanaged,
                     confirm_legacy_vm_removal=args.confirm_legacy_vm_removal,
+                    confirmed_profile=args.profile,
                     materialize=configure,
                 )
             elif args.action == "credentials" and args.expiry:
