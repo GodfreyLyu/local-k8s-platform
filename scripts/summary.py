@@ -6,6 +6,8 @@ import shlex
 # Text shown when a step cannot delete anything by design, so reviewers never infer it from silence.
 NEVER_DELETES = "none; this step never deletes resources"
 VALUE_CHARS = 80
+# Unmanaged objects shown individually in a delete confirmation before pointing at the JSON inventory.
+UNMANAGED_LISTED = 25
 
 
 # Inputs: resource, namespace and name. Outputs: display label. Purpose: one object naming style.
@@ -201,8 +203,20 @@ def _delete(summary, args, report):
         _add(summary, "delete", f"unmanaged PersistentVolumeClaim {claim}", "not managed by this environment")
     for volume in unmanaged.get("persistent_volumes", []):
         _add(summary, "delete", f"unmanaged PersistentVolume {volume}", "not managed by this environment")
-    if unmanaged.get("objects"):
-        _add(summary, "delete", "other unmanaged objects", f"{len(unmanaged['objects'])} object(s)")
+    # Ordinary unmanaged objects are listed by identity; a long list points at the exact inventory.
+    objects = unmanaged.get("objects") or []
+    for item in objects[:UNMANAGED_LISTED]:
+        place = f"{item['namespace']}/" if item.get("namespace") else ""
+        _add(summary, "delete", f"unmanaged {item['resource']} {place}{item['name']}", f"uid {item['uid']}")
+    if len(objects) > UNMANAGED_LISTED:
+        _add(
+            summary, "delete", f"{len(objects) - UNMANAGED_LISTED} more unmanaged object(s)",
+            f"see snapshot.data_loss.unmanaged.objects in {report.get('review')}",
+        )
+    if loss:
+        summary["notes"].append(
+            f"Exact data-loss inventory with UIDs: snapshot.data_loss in {report.get('review')}."
+        )
     files = report.get("workspace_files")
     handling = {
         "keep": ("workspace files", "kept; creation report becomes deleted"),
@@ -219,6 +233,9 @@ def _delete(summary, args, report):
     confirmation = report.get("confirmation") or {}
     if report.get("requires_execute") and confirmation.get("profile"):
         text = f"To authorize, the user confirms the profile name {confirmation['profile']}"
+        statements = confirmation.get("operator_confirms") or []
+        if statements:
+            text += ", which also affirms: " + " ".join(statements)
         if confirmation.get("unmanaged_data_acceptance_required"):
             text += (
                 " and explicitly accepts the loss of the unmanaged data listed above; the name "

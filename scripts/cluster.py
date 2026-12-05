@@ -69,13 +69,15 @@ def _minikube_home():
     return home if home.name == ".minikube" else home / ".minikube"
 
 
-# Inputs: configuration, Minikube binary, home, and optional TMPDIR. Outputs: command prefix.
-# Purpose: select the same paths for inspection and execution. Dependencies: Minikube environment.
-def _minikube_command(config, minikube, home, *, tmpdir=None):
+# Inputs: configuration, Minikube binary, home, optional TMPDIR, and optional pinned driver backend
+# variables. Outputs: command prefix. Purpose: select the same paths and backend for inspection and
+# execution. Dependencies: Minikube environment, delete_safety.env_prefix.
+def _minikube_command(config, minikube, home, *, tmpdir=None, environment=None):
     kubeconfig = config["cluster"]["kubeconfig"]
     if os.pathsep in kubeconfig:
         raise ValueError("Minikube requires one kubeconfig path without a path-list separator.")
-    command = ["/usr/bin/env", f"KUBECONFIG={kubeconfig}", f"MINIKUBE_HOME={home}"]
+    command = delete_safety.env_prefix(environment or {})
+    command += [f"KUBECONFIG={kubeconfig}", f"MINIKUBE_HOME={home}"]
     if tmpdir is not None:
         command.append(f"TMPDIR={tmpdir}")
     return command + [minikube]
@@ -1090,11 +1092,15 @@ def _review_vm_history(workspace, snapshot, confirm_legacy_vm_removal):
 # Inputs: workspace, reviewed snapshot and attempt record. Outputs: none or refusal.
 # Purpose: verify VM exit for current and prior attempts before handling workspace files.
 def _require_vm_history(workspace, snapshot, record):
-    if record["deletion"] == "completed" and not delete_safety.machines_removed(
-        snapshot["machine_evidence"]
-    ):
-        record.update(status="uncertain", deletion="uncertain")
-        raise RuntimeError("VM removal could not be confirmed. Workspace files are unchanged.")
+    if record["deletion"] == "completed":
+        # This is the final check before workspace handling; the stored result always reflects it.
+        removed, reason = delete_safety.removal(snapshot["machine_evidence"])
+        record["machine_check"] = {"removed": removed, "reason": reason, "stage": "final"}
+        if not removed:
+            record.update(status="uncertain", deletion="uncertain")
+            raise RuntimeError(
+                f"VM removal could not be confirmed: {reason} Workspace files are unchanged."
+            )
     legacy, unconfirmed = _vm_removal_history(workspace)
     if unconfirmed or legacy != snapshot.get("legacy_vm_removal", {}):
         raise RuntimeError(
@@ -1102,25 +1108,40 @@ def _require_vm_history(workspace, snapshot, record):
         )
 
 
-# Inputs: workspace and its creation report. Outputs: (Minikube home argument, source label).
-# Purpose: use the home recorded at creation, keeping a reviewed alias when one still resolves to it,
-# so deletion never follows an unrelated ambient MINIKUBE_HOME. Dependencies: private plan records.
-def _delete_home(workspace, creation):
+# Inputs: the workspace's creation report. Outputs: (Minikube home argument, blocker text or None).
+# Purpose: pass Minikube exactly the directory Python inspects. Minikube uses MINIKUBE_HOME as-is when
+# its basename is `.minikube` and appends `.minikube` otherwise, so the recorded, resolved data
+# directory is passed directly. An alias could be repointed between checks and dispatch, so a
+# directory reachable only through one is refused. Dependencies: local paths.
+def _delete_home(creation):
     recorded = creation.get("minikube_home")
     if not recorded:
         # _home_blocker reports the missing record; the ambient home is only displayed.
-        return _minikube_home(), "environment"
-    candidates = [(_minikube_home(), "environment")]
-    plan_id = creation.get("plan_id")
-    if isinstance(plan_id, str) and re.fullmatch(r"[0-9a-f]{64}", plan_id):
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            plan = read_json(workspace / "plans" / "cluster" / f"{plan_id}.json")
-            candidates.append((Path(plan["snapshot"]["home_argument"]), "creation-plan"))
-    for home, source in candidates:
-        with suppress(OSError, RuntimeError):
-            if str(home.resolve()) == recorded:
-                return home, source
-    return Path(recorded), "creation-report"
+        return _minikube_home(), None
+    home = Path(recorded)
+    if home.name != ".minikube":
+        return home, (
+            f"The recorded Minikube home {home} is not named .minikube, so Minikube would use "
+            f"{home / '.minikube'} instead; it could be reached only through an alias, which delete refuses."
+        )
+    if str(home.resolve()) != recorded:
+        return home, (
+            f"The recorded Minikube home {home} now resolves through a symbolic link to {home.resolve()}; "
+            "deletion through an alias that can change before dispatch is refused."
+        )
+    return home, None
+
+
+# Inputs: resolved Minikube home, profile name, and reviewed machine names. Outputs: machine records
+# that exist for the profile. Purpose: find residual records for every node, including nodes added
+# after creation (NAME-mNN), not only the configured ones. Dependencies: directory listing.
+def _profile_machine_records(home, name, reviewed=()):
+    machines = home / "machines"
+    found = {machine for machine in reviewed if _record_exists(machines / machine)}
+    with suppress(FileNotFoundError):
+        pattern = rf"{re.escape(name)}(?:-m[0-9]{{2,}})?"
+        found.update(entry.name for entry in machines.iterdir() if re.fullmatch(pattern, entry.name))
+    return sorted(found)
 
 
 # Inputs: configuration, workspace, file mode, and optional reviewed ID.
@@ -1129,9 +1150,8 @@ def _delete_home(workspace, creation):
 def _delete_snapshot(config, workspace, files, *, plan_id=None, confirm_legacy_vm_removal=False):
     name = config["cluster"]["name"]
     creation, deleted = _workspace_creation(config, workspace)
-    home_argument, home_source = _delete_home(workspace, creation)
+    home_argument, home_problem = _delete_home(creation)
     snapshot = _snapshot(config, home=home_argument)
-    snapshot["minikube_home_source"] = home_source
     # The start command and its collision blockers describe a new profile, not this deletion.
     del snapshot["command"]
     entries = _workspace_entries(workspace)
@@ -1145,7 +1165,7 @@ def _delete_snapshot(config, workspace, files, *, plan_id=None, confirm_legacy_v
         machine_evidence=None,
     )
     blockers = snapshot["blockers"]
-    if blocker := _home_blocker(workspace, snapshot, creation):
+    if blocker := home_problem or _home_blocker(workspace, snapshot, creation):
         blockers.append(blocker)
         return snapshot
     if files == "purge":
@@ -1160,8 +1180,11 @@ def _delete_snapshot(config, workspace, files, *, plan_id=None, confirm_legacy_v
             )
     if not snapshot["profile_exists"]:
         blockers.extend(_review_vm_history(workspace, snapshot, confirm_legacy_vm_removal))
+        machines = _profile_machine_records(
+            Path(snapshot["minikube_home"]), name, snapshot["machine_conflicts"]
+        )
         leftovers = [
-            *(f"machine {node}" for node in snapshot["machine_conflicts"]),
+            *(f"machine {machine}" for machine in machines),
             *(f"kubeconfig {kind} {name}" for kind in snapshot["kubeconfig_conflicts"]),
         ]
         if leftovers:
@@ -1248,8 +1271,12 @@ def _delete_snapshot(config, workspace, files, *, plan_id=None, confirm_legacy_v
         data_loss=data_loss,
         kubeconfig_sha256=config_hash,
         machine_evidence=machine_evidence,
+        # Minikube inherits the same pinned backend variables as the inspection and removal checks.
         delete_command=(
-            _minikube_command(config, snapshot["minikube"]["path"], snapshot["home_argument"])
+            _minikube_command(
+                config, snapshot["minikube"]["path"], snapshot["home_argument"],
+                environment=(machine_evidence.get("backend") or {}).get("environment"),
+            )
             + ["delete", f"--profile={name}"]
         ),
     )
@@ -1336,6 +1363,15 @@ def _execute_delete(config, workspace, review, materialize, *, confirmation=None
             write_json(consumed, record)
         _reviewed_home(snapshot)
         residual = _snapshot(config, home=home)["blockers"]
+        # The configured nodes are not the whole profile: check every reviewed machine and any
+        # NAME-mNN record, such as a node added after creation.
+        configured = set(config["derived"]["cluster"]["nodes"])
+        reviewed = (snapshot["machine_evidence"] or {}).get("machines") or []
+        residual += [
+            f"Minikube machine record {machine} remains."
+            for machine in _profile_machine_records(Path(snapshot["minikube_home"]), snapshot["profile"], reviewed)
+            if machine not in configured
+        ]
         if residual:
             record["residual"] = residual
             raise RuntimeError(
@@ -1392,6 +1428,59 @@ def _execute_delete(config, workspace, review, materialize, *, confirmation=None
             "workspace before any new plan."
         ) from None
     return record
+
+
+# Inputs: delete snapshot. Outputs: statements the operator affirms by confirming the profile name,
+# or an empty list when nothing will be deleted. Purpose: the workspace lock coordinates only this
+# tool, and Minikube deletes by name, so exclusivity and quiescence must come from the operator.
+def _operator_statements(snapshot):
+    if snapshot.get("action") != "delete":
+        return []
+    evidence = snapshot.get("machine_evidence") or {}
+    backend = evidence.get("backend")
+    target = f"its {evidence.get('driver')} driver backend"
+    if backend:
+        target += f" ({backend['privilege']} access, identity {backend['fingerprint']})"
+    return [
+        f"No other Minikube, driver, or tool operation touches profile {snapshot['profile']} or "
+        f"{target} until native removal is verified.",
+        "No Kubernetes writer changes cluster data from the final inventory through dispatch.",
+    ]
+
+
+# Inputs: reviewed and current delete snapshots. Outputs: changed fields, data-loss object changes by
+# UID, newly listed unmanaged data, and new blockers. Purpose: show the reviewer exactly why an
+# approval no longer applies. Dependencies: the data_loss shape from delete_safety.
+def _delete_drift(reviewed, current):
+    changed = sorted(key for key in reviewed.keys() | current.keys() if reviewed.get(key) != current.get(key))
+    old, new = reviewed.get("data_loss") or {}, current.get("data_loss") or {}
+
+    # Inputs: one inventory entry. Outputs: a readable identity with its UID.
+    def label(item):
+        place = f"{item['namespace']}/" if item.get("namespace") else ""
+        return f"{item['resource']} {place}{item['name']} (uid {item['uid']})"
+
+    old_objects = {item["uid"]: item for item in old.get("objects") or []}
+    new_objects = {item["uid"]: item for item in new.get("objects") or []}
+    old_unmanaged, new_unmanaged = old.get("unmanaged") or {}, new.get("unmanaged") or {}
+    added_unmanaged = [
+        label(item) for item in new_unmanaged.get("objects") or []
+        if item["uid"] not in {entry["uid"] for entry in old_unmanaged.get("objects") or []}
+    ]
+    for key, noun in (
+        ("namespaces", "namespace"), ("persistent_volume_claims", "PersistentVolumeClaim"),
+        ("persistent_volumes", "PersistentVolume"),
+    ):
+        added_unmanaged += [
+            f"{noun} {name}" for name in new_unmanaged.get(key) or [] if name not in (old_unmanaged.get(key) or [])
+        ]
+    return {
+        "changed": changed,
+        "new_unmanaged": added_unmanaged,
+        "added_objects": [label(item) for uid, item in sorted(new_objects.items()) if uid not in old_objects],
+        "removed_objects": [label(item) for uid, item in sorted(old_objects.items()) if uid not in new_objects],
+        "new_blockers": [item for item in current.get("blockers") or [] if item not in (reviewed.get("blockers") or [])],
+    }
 
 
 # Inputs: reviewed delete snapshot. Outputs: whether its data-loss inventory lists unmanaged data.
@@ -1493,11 +1582,25 @@ def delete(
                 confirm_legacy_vm_removal=confirm_legacy_vm_removal,
             )
             if current != review["snapshot"]:
+                # The approval covered the reviewed evidence only. Report the drift and stop; a new
+                # approval needs a fresh plan ID, and nothing is retried automatically.
+                drift = _delete_drift(review["snapshot"], current)
+                path = workspace / "reports" / "cluster-delete-drift.json"
+                write_json(path, {"plan_id": plan_id, **drift})
+                new = drift["new_unmanaged"]
+                detail = f" Newly listed unmanaged data: {'; '.join(new[:10])}" if new else ""
+                more = f" (and {len(new) - 10} more)" if len(new) > 10 else ""
                 raise RuntimeError(
                     "Host, Minikube, profile, identity, cluster data, or workspace evidence changed "
-                    "since review; prepare a fresh plan."
+                    f"since review: {', '.join(drift['changed'])}.{detail}{more} minikube delete was "
+                    f"not run. Details: {path}. Ask whether the changed data is expected to be "
+                    "deleted; if so, prepare a fresh plan and approve its new plan ID."
                 )
-            accepted = {"profile": confirmed_profile, "unmanaged_data": include_unmanaged}
+            accepted = {
+                "profile": confirmed_profile,
+                "operator_confirms": _operator_statements(reviewed),
+                "unmanaged_data": include_unmanaged,
+            }
             return _execute_delete(config, workspace, review, materialize, confirmation=accepted)
     snapshot = review["snapshot"]
     effects = {
@@ -1524,15 +1627,16 @@ def delete(
         "kubeconfig": snapshot["kubeconfig"],
         "minikube": snapshot["minikube"],
         "minikube_home": snapshot["minikube_home"],
-        "minikube_home_source": snapshot.get("minikube_home_source"),
         "action": snapshot["action"],
         "delete_command": snapshot["delete_command"],
         "workspace_files": files,
         "driver": (evidence or {}).get("driver"),
         "removal_check": _removal_check(evidence),
-        # One confirmation: the user types the profile name and, when listed, accepts unmanaged loss.
+        # One confirmation: the user types the profile name, which also affirms these operator
+        # statements, and, when listed, accepts unmanaged loss.
         "confirmation": {
             "profile": snapshot["profile"],
+            "operator_confirms": _operator_statements(snapshot),
             "unmanaged_data_acceptance_required": unmanaged,
         },
         "data_loss": snapshot["data_loss"],
