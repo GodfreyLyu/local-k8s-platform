@@ -1,0 +1,36 @@
+{
+  "$comment": "Purpose: demonstrate a KubeRay-only environment that prepares an existing Minikube cluster for a model project's RayService; replace the API server /32 addresses with the values inspect reports.",
+  "schema_version": 1,
+  "environment_id": "models-dev",
+  "cluster": {
+    "type": "minikube",
+    "mode": "reuse",
+    "context": "minikube",
+    "kubeconfig": "~/.kube/config"
+  },
+  "postgres": {
+    "enabled": false
+  },
+  "kafka": {
+    "enabled": false
+  },
+  "monitoring": {
+    "enabled": false
+  },
+  "storage": {
+    "mode": "reuse"
+  },
+  "gpu": {
+    "enabled": false
+  },
+  "kuberay": {
+    "enabled": true
+  },
+  "network": {
+    "api_server_cidrs": ["10.96.0.1/32", "192.168.49.2/32"]
+  },
+  "budget": {
+    "max_memory_requests_mib": 512,
+    "min_disk_free_mib": 512
+  }
+}

@@ -11,6 +11,7 @@ configuration fields.
 | PostgreSQL enabled | Resolve local OpenSSL or plan its package installation. |
 | Kafka enabled | Reuse Strimzi 1.3.0, or plan its Operator, CRDs and RBAC. |
 | Monitoring enabled | Reuse Prometheus Operator and a matching Prometheus instance, or prepare missing resources. |
+| KubeRay enabled | Reuse a compatible KubeRay v1.8.x Operator that watches the Ray namespace, or plan the namespace, its NetworkPolicies, the `ray.io` CRDs, namespaced RBAC and the Operator. See [KubeRay](kuberay.md). |
 
 ## Workflow
 
@@ -70,9 +71,14 @@ resource ownership, or resource contents require a fresh plan. The plan is consu
 before the first write. Resources use atomic `kubectl create` calls. Existing
 resources are never patched, imported, replaced, or deleted.
 
-Use `--component strimzi`, `--component monitoring`, or `--component openssl` for a
-single dependency. Repeat the same selection when previewing or executing its plan.
-A disabled component is rejected at the CLI entry point.
+Use `--component strimzi`, `--component monitoring`, `--component kuberay`, or
+`--component openssl` for a single dependency. Repeat the same selection when
+previewing or executing its plan. A disabled component is rejected at the CLI entry
+point. The default selection includes every enabled component.
+
+Each plan report lists `cluster_scoped_changes` (namespaces, CRDs, and cluster RBAC)
+and the `resource_requests` of each new workload. The summary marks those entries and
+shows the plan ID and packaged versions.
 
 ## Operators and namespaces
 
@@ -91,16 +97,23 @@ New Prometheus Operator installations use version `v0.95.2`. Its upstream v0.95.
 use version `v3.16.0`. Their Pod labels match `monitoring.pod_labels`. Their monitor
 and rule selectors match `monitoring.release` in the monitoring namespace.
 
+The KubeRay Operator runs in `kuberay.namespace` (default `<environment_id>-ray`). New
+installations watch only that namespace, use namespaced RBAC there, and add four
+cluster-scoped `ray.io` CRDs. The prerequisite plan owns that namespace; the bootstrap
+stage never creates it. Discovery covers every namespace and checks each Operator's
+effective watch scope. See [KubeRay](kuberay.md) for reuse rules and blockers.
+
 The minimal Prometheus instance requests 256Mi of memory. Its config reloader
 requests 16Mi when the packaged Operator is used. The Operator requests 100Mi.
-Strimzi requests 384Mi. These requests count toward the configured memory budget.
+Strimzi requests 384Mi. The KubeRay Operator requests 128Mi. These requests count
+toward the configured memory budget.
 Previously installed, owned prerequisites also count when planning another
 component. Externally owned reused services are excluded from that budget, but
 their current use affects measured free capacity.
 
 The default combined data-service profile requests 1088Mi. Installing both
-Operators and Prometheus adds 756Mi, for a total of 1844Mi. The example and
-configuration default use a 2048Mi memory budget.
+Operators and Prometheus adds 756Mi, for a total of 1844Mi. Adding KubeRay makes
+1972Mi. The example and configuration default use a 2048Mi memory budget.
 A budget does not prove that the selected nodes have enough memory.
 
 Prometheus uses temporary storage, a six-hour retention period, and a 256MB
@@ -174,4 +187,5 @@ review the exact prerequisite and Terraform plans before execution.
 
 For upstream context, see [Strimzi 1.3.0 installation](https://strimzi.io/docs/operators/1.3.0/deploying),
 [Prometheus Operator installation](https://prometheus-operator.dev/docs/getting-started/installation/),
-and [Prometheus deployment](https://prometheus-operator.dev/docs/platform/platform-guide/).
+[Prometheus deployment](https://prometheus-operator.dev/docs/platform/platform-guide/),
+and [KubeRay v1.8.0](https://github.com/kuberay-project/kuberay/releases/tag/v1.8.0).

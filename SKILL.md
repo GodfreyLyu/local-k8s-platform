@@ -1,12 +1,12 @@
 ---
 name: local-k8s-platform
-description: Create a new, explicitly named Minikube cluster or reuse an existing one, prepare missing prerequisites, and configure PostgreSQL, Kafka, and an optional GPU device plugin on it. Use for local Kubernetes platform setup, GPU plugin installation on krunkit nodes, reviewed installation plans, and readiness checks. Application releases are outside its scope.
+description: Create a new, explicitly named Minikube cluster or reuse an existing one, prepare missing prerequisites, and configure PostgreSQL, Kafka, an optional GPU device plugin, and an optional KubeRay Operator on it. Use for local Kubernetes platform setup, GPU plugin installation on krunkit nodes, preparing a cluster for a model project's RayService, reviewed installation plans, and readiness checks. Application and model releases are outside its scope.
 ---
 <!-- Purpose: Route local platform requests through validated configuration and packaged execution tools. -->
 
 # Local Kubernetes Platform
 
-Configure one platform environment per Minikube cluster. Reuse an existing cluster, or create a new profile with an explicit name through a reviewed plan. This release requires Calico. Reuse compatible Strimzi and Prometheus installations. Prepare missing Operators, a minimal Prometheus instance, and local OpenSSL through reviewed prerequisite plans. Required manifests, Terraform files, and Python scripts are included.
+Configure one platform environment per Minikube cluster. Reuse an existing cluster, or create a new profile with an explicit name through a reviewed plan. This release requires Calico. Reuse compatible Strimzi, Prometheus, and KubeRay installations. Prepare missing Operators, a minimal Prometheus instance, and local OpenSSL through reviewed prerequisite plans. Required manifests, Terraform files, and Python scripts are included.
 
 Use English for maintained documentation and code comments. Respond in the user's preferred language.
 
@@ -17,12 +17,13 @@ Use English for maintained documentation and code comments. Respond in the user'
 - To delete a cluster this workspace created, read [Delete a created cluster](references/operations.md#delete-a-created-cluster).
 - For small-model local training and existing Minikube CSI storage, read [local-training.md](references/local-training.md).
 - To install the GPU device plugin or run the GPU smoke test, read [gpu.md](references/gpu.md).
+- To prepare a cluster for a model project's RayService (KubeRay), alone or in an existing environment, read [kuberay.md](references/kuberay.md).
 - Before inspecting a cluster, deploying resources, or writing credentials, read the relevant procedure in [operations.md](references/operations.md).
 - For missing Operators, monitoring setup, or local OpenSSL, read [prerequisites.md](references/prerequisites.md).
 - For implementation changes or scope decisions, read [design.md](references/design.md).
 - For offline Terraform checks or provider startup errors, read [validation.md](references/validation.md) and use `scripts/validate.py`.
 
-Support a single PostgreSQL StatefulSet, a single Strimzi KRaft node, and an optional GPU device plugin that advertises the krunkit render node as `devic.es/dri`. Enable any combination of these; a GPU-only environment disables monitoring and storage. Local storage and monitoring integration are optional. Cluster creation never starts an existing profile. It recreates a profile only through an explicitly requested, separately authorized `cluster --overwrite` plan, and deletes one only through such a `cluster --overwrite` or `delete` plan, in both cases for a profile this workspace created. Operator replacement, HTTPS ingress, CNPG, PITR, and application releases are outside this version's scope. Explain unsupported requests rather than trying to enable them through configuration.
+Support a single PostgreSQL StatefulSet, a single Strimzi KRaft node, an optional GPU device plugin that advertises the krunkit render node as `devic.es/dri`, and an optional KubeRay v1.8 Operator (`kuberay.enabled`) that watches one dedicated Ray namespace. Enable any combination of these; a GPU-only or KubeRay-only environment disables monitoring and storage. KubeRay prepares only the Operator, CRDs, and an isolated namespace; the model project owns its image, RayService, Ray Pods, GPU requests, and HTTP endpoint. Local storage and monitoring integration are optional. Cluster creation never starts an existing profile. It recreates a profile only through an explicitly requested, separately authorized `cluster --overwrite` plan, and deletes one only through such a `cluster --overwrite` or `delete` plan, in both cases for a profile this workspace created. Operator replacement, HTTPS ingress, CNPG, PITR, and application releases are outside this version's scope. Explain unsupported requests rather than trying to enable them through configuration.
 
 ## Present each step
 
@@ -38,7 +39,7 @@ The summary is built from the report only and never contacts the cluster. Offlin
 ## Form an explicit configuration
 
 1. Identify the cluster mode, context or new cluster name, environment ID, data services, storage, application namespace, and resource budget. Use the request and available evidence. Never invent a cluster name; ask for one when a new cluster is wanted.
-2. Copy `assets/environment.example.json` (existing cluster) or `assets/environment.create.example.json` (new cluster) outside the packaged assets. Keep passwords and private keys out of the copy.
+2. Copy `assets/environment.example.json` (existing cluster), `assets/environment.create.example.json` (new cluster), or `assets/environment.kuberay.example.json` (KubeRay only) outside the packaged assets. To add KubeRay to an existing environment, add `"kuberay": {"enabled": true}` to its current configuration and keep its workspace. Keep passwords and private keys out of the copy.
 3. Use `scripts/platform.py`. It checks inputs and fills in defaults. Pass that resolved configuration to later steps. Do not add a second set of input checks or unrelated shell commands.
 4. Use one private workspace for the environment and cluster. Keep packaged assets unchanged. Apply later configuration changes through the same workspace.
 
@@ -108,9 +109,9 @@ The workspace lock covers planning through native removal verification for this 
 python3 -B scripts/platform.py --config environment.json --workspace /private/path/foo-dev prerequisites
 ```
 
-This prepares a plan for enabled components. It reuses compatible installations and lists missing resources and local package commands. It does not install anything. Use `--component openssl` for local preparation without contacting Kubernetes. If no changes are needed, continue to `inspect`.
+This prepares a plan for enabled components. It reuses compatible installations and lists missing resources and local package commands. It does not install anything. Use `--component openssl` for local preparation without contacting Kubernetes. Use `--component kuberay` to add KubeRay to an existing environment with a plan that contains only KubeRay changes. If no changes are needed, continue to `inspect`.
 
-Present the target, reused resources, namespace, versions, requested memory, and exact changes. Include cluster-scoped CRDs and RBAC. Obtain any missing authorization for that plan. Then execute it with `prerequisites --plan-id REVIEWED_PLAN_ID --execute`. This authorization is separate from later Terraform changes and Secret writes.
+Present the target, plan ID, reused resources, namespace, versions, resource requests, requested memory, and exact changes. Include cluster-scoped CRDs and RBAC, which the summary marks `cluster-scoped`. For KubeRay, also present the target namespace the model project should use and the Operator's watch scope. Obtain any missing authorization for that plan. Then execute it with `prerequisites --plan-id REVIEWED_PLAN_ID --execute`. This authorization is separate from later Terraform changes and Secret writes.
 
 Do not replace, upgrade, or adopt existing Operators. Stop on conflicts or stale plans. Preserve partial installations and prepare a fresh plan before resuming. An installed Operator or a Ready Prometheus Pod does not establish scrape health or alert delivery.
 
@@ -161,7 +162,7 @@ Both commands plan first; add `--plan-id REVIEWED_PLAN_ID --execute` after autho
 python3 -B scripts/platform.py --config environment.json --workspace /private/path/foo-dev verify
 ```
 
-`verify` is read-only. It reports baseline readiness per object: each Kafka Topic, User, and PVC, and each enabled component's PodMonitor and alert rules. Functional results are reported separately. When Prometheus is readable through the API server pod proxy, it also checks actual targets, samples, and rules; otherwise those items stay pending with the reason. A failed functional check fails the command.
+`verify` is read-only. It reports baseline readiness per object: each Kafka Topic, User, and PVC, each enabled component's PodMonitor and alert rules, and for KubeRay the target namespace, Operator rollout, effective watch scope, and each served Ray API. Functional results are reported separately; KubeRay Operator scrape health, RayService HTTP predictions, and GPU execution are separate items, and the last two belong to the model project. When Prometheus is readable through the API server pod proxy, it also checks actual targets, samples, and rules; otherwise those items stay pending with the reason. A failed functional check fails the command.
 
 Functional acceptance for PostgreSQL and Kafka runs through a reviewed plan:
 

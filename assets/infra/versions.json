@@ -107,6 +107,18 @@
         "linux/s390x"
       ]
     },
+    "kuberay_operator": {
+      "reference": "quay.io/kuberay/operator:v1.8.0@sha256:3c3fa129852bdf8801e885189c0561d8848e73be5745f2204a49760216d42a58",
+      "asset": "../prerequisites/kuberay.json",
+      "platforms": [
+        "linux/amd64",
+        "linux/arm64"
+      ],
+      "platform_digests": {
+        "linux/amd64": "sha256:78b4c221cce3b03723baa0f74f4bff072671db521bc099fe16c6d34fc1f476f6",
+        "linux/arm64": "sha256:79f0985b897b929345864b1189a5946943a796a2801f0333d3116e035be649ef"
+      }
+    },
     "prometheus": {
       "reference": "quay.io/prometheus/prometheus:v3.16.0@sha256:9332054523223e2ddc18d8101799d54a4a8d823b030c53216f063a6c117773cd",
       "asset": "../prerequisites/prometheus.json",
@@ -124,7 +136,10 @@
     "strimzi_operator": "1.3.0",
     "strimzi_crd_api": "kafka.strimzi.io/v1",
     "kafka": "4.3.1",
-    "prometheus_crd_api": "monitoring.coreos.com/v1"
+    "prometheus_crd_api": "monitoring.coreos.com/v1",
+    "kuberay_operator": "v1.8.x",
+    "kuberay_crd_api": "ray.io/v1",
+    "kuberay_kubernetes": "1.35-1.37 (built with k8s.io v0.37.0; upstream e2e on kind v1.35.0)"
   },
   "provenance": {
     "reference_project": "platform-infra",
@@ -132,7 +147,8 @@
     "reference_review_date": "2026-11-12",
     "note": "Terraform image pins came from read-only project references. Prerequisite bundle sources and image digests were checked against official releases and registries. Runtime compatibility is not certified.",
     "platforms_note": "Image platforms were read from each pinned digest's registry index on 2026-11-22. Prometheus Operator v0.95.1 published linux/amd64 only, so v0.95.2 replaced it.",
-    "gpu_note": "The generic-device-plugin pin came from a read-only project reference. Its index digest and platforms were read from Docker Hub on 2026-11-23; the index lists linux/arm as v7."
+    "gpu_note": "The generic-device-plugin pin came from a read-only project reference. Its index digest and platforms were read from Docker Hub on 2026-11-23; the index lists linux/arm as v7.",
+    "kuberay_note": "KubeRay v1.8.0 (2026-11-26) was selected over v1.7.3 because only v1.8 sets RAY_AUTH_MODE=disabled by default, which Ray 2.61 (token auth on by default) needs. The chart archive matched the official kuberay-helm index digest. The operator index digest and its linux/amd64 and linux/arm64 platforms were read from quay.io on 2026-12-07."
   },
   "runtime_verified": false,
   "prerequisites": {
@@ -158,6 +174,16 @@
       "version": "v3.16.0",
       "asset": "../prerequisites/prometheus.json",
       "sha256": "6f86a31c64015066092cb427fabdc4799a20ea39c8238666dee360b1a9f691e3"
+    },
+    "kuberay": {
+      "version": "v1.8.0",
+      "asset": "../prerequisites/kuberay.json",
+      "sha256": "2243f74334752eb03eb1ff73c490d281d84bbcccf99cbc294e477fdcdb232554",
+      "source": {
+        "url": "https://github.com/ray-project/kuberay-helm/releases/download/kuberay-operator-1.8.0/kuberay-operator-1.8.0.tgz",
+        "sha256": "5a52af6c4781fb2e85404cda7c88c759a7dfd3697fa1246e59a46768f17da29f",
+        "release": "https://github.com/kuberay-project/kuberay/releases/tag/v1.8.0"
+      }
     }
   }
 }

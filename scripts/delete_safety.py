@@ -37,9 +37,11 @@ REPORTS = {
     "cluster", "cluster-delete", "cluster-deleted", "cluster-delete-drift", "cluster-reconcile", "cluster-recreated",
     "acceptance-postgres", "acceptance-kafka", "backup", "restore", "credentials-expiry",
     "credentials-postgres", "credentials-kafka", "gpu-smoke", "interfaces", "inventory",
-    "verification",
+    "verification", "kuberay-isolation",
 }
-REPORTS.update(f"prerequisites-{name}" for name in ("all", "strimzi", "monitoring", "openssl"))
+REPORTS.update(
+    f"prerequisites-{name}" for name in ("all", "strimzi", "monitoring", "kuberay", "openssl")
+)
 PLAN_FILES = {
     "init-log.json", "plan-log.json", "apply-log.json", "review.json", "plan.tfplan",
     "failed.json", "consumed.json", "invalidated.json",

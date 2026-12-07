@@ -2,7 +2,7 @@
 
 # Local Kubernetes Platform
 
-An agent skill for creating or reusing a local Minikube cluster and setting up PostgreSQL, Kafka, and an optional GPU device plugin on it.
+An agent skill for creating or reusing a local Minikube cluster and setting up PostgreSQL, Kafka, an optional GPU device plugin, and an optional KubeRay Operator for model serving on it.
 
 A local data platform needs storage, credentials, network rules, and monitoring to work together. This project brings those pieces into one configuration and a staged Terraform workflow. The agent helps choose settings and explain results. Python and Terraform handle the actual operations.
 
@@ -17,7 +17,7 @@ Live runs on 2026-11-22 and 2026-11-23 created a three-node krunkit Minikube pro
 | Area | Current support |
 |---|---|
 | Cluster | Reuse an existing Minikube cluster, or create a new, explicitly named profile through a reviewed plan. A separately reviewed `--overwrite` plan recreates that profile when it is missing or no longer matches the workspace records. The previous workspace is archived. A separately reviewed `delete` plan deletes the profile after the user confirms its name. It reads the driver from the profile record and confirms that the VM or container is gone for every creatable driver. Workspace files are kept by default, or archived or purged on request. |
-| Configuration | Choose PostgreSQL, Kafka, the GPU plugin, or any combination. Set names, resource requests, storage, and application access. |
+| Configuration | Choose PostgreSQL, Kafka, the GPU plugin, KubeRay, or any combination. Set names, resource requests, storage, and application access. |
 | Environment checks | Read cluster identity, ownership, node capacity, DNS, storage, and required operators. |
 | Prerequisites | Reuse compatible installations or prepare reviewed plans for missing Operators, minimal Prometheus, and local OpenSSL. |
 | PostgreSQL | One StatefulSet with persistent storage, TLS, an application login, and a separate monitoring login. |
@@ -25,6 +25,7 @@ Live runs on 2026-11-22 and 2026-11-23 created a three-node krunkit Minikube pro
 | Storage | Reuse a checked class, create a class using the existing CSI driver, or install a separate Local Path provisioner. |
 | Monitoring | Add PodMonitors and alert rules to an existing Prometheus installation. |
 | GPU | Advertise the krunkit render device as `devic.es/dri` through a device plugin on selected nodes, and run an authorized smoke-test Pod. See [GPU device plugin](references/gpu.md). |
+| KubeRay | Reuse a compatible KubeRay v1.8.x Operator, or install the pinned v1.8.0 Operator scoped to one restricted, isolated Ray namespace, so a separate model project can deploy a `RayService` and serve HTTP predictions. Works alone or in an existing environment. See [KubeRay](references/kuberay.md). |
 | Credentials | Prepare local PostgreSQL credentials, copy selected client credentials into the application namespace, and report certificate expiry and stale copies (read-only). |
 | PostgreSQL recovery | Through reviewed plans, take a checksummed logical backup to a private host directory and restore a verified snapshot in a network-isolated local Docker container and compare row counts and a fixture row. |
 | Changes | Save a plan, review its changes, and apply that exact plan. |
@@ -37,6 +38,7 @@ Only one managed platform environment is supported per cluster. Keep one workspa
 
 - Start, resize, or delete clusters it did not create, replace the CNI, or replace and upgrade operators. Recreating or deleting its own profile requires an explicit, reviewed `cluster --overwrite` or `delete` plan.
 - Build application images, deploy applications, run schema migrations, or manage message formats.
+- Build model images or deploy a `RayService`, Ray Pods, or model endpoints. KubeRay preparation stops at the Operator, CRDs, and Ray namespace.
 - Provide PostgreSQL replication, Kafka replication, automatic failover, or production high availability.
 - Set up HTTPS ingress, CNPG, object storage, WAL archiving, or point-in-time recovery.
 - Automatically renew certificates, rotate credentials, or schedule backups. Renewal follows a documented manual order; backups and restore drills run on request.
@@ -105,6 +107,7 @@ The skill can prepare these additional dependencies through a reviewed plan:
 - Strimzi `1.3.0` and its CRDs when Kafka is enabled. The Operator runs in the configured Kafka namespace.
 - Prometheus Operator and a minimal Prometheus instance when monitoring is enabled.
 - Local OpenSSL for PostgreSQL credential preparation, through an existing supported package manager.
+- KubeRay `v1.8.0`, its `ray.io` CRDs, and an isolated Ray namespace when KubeRay is enabled. The Operator watches only that namespace.
 
 Compatible existing installations are reused. New monitoring installations use Prometheus Operator `v0.95.2` and Prometheus `v3.16.0`. The [prerequisite guide](references/prerequisites.md) covers scope, permissions, local package managers, and recovery.
 
@@ -180,6 +183,30 @@ Review the actual changes and plan ID. Later stages need their prerequisites to 
 
 `apply` shows a preview by default. Cluster changes require `--execute`. Credential publication uses the same explicit flag. Follow the [operations guide](references/operations.md) for the full sequence.
 
+### Prepare KubeRay for a model project
+
+For a KubeRay-only cluster, start from [environment.kuberay.example.json](assets/environment.kuberay.example.json). It disables the data services, monitoring, storage, and GPU, and enables `kuberay`. Replace the API server `/32` addresses with the reviewed values:
+
+```sh
+cp assets/environment.kuberay.example.json ../models-environment.json
+python3 -B scripts/platform.py --config ../models-environment.json --workspace "$HOME/local-k8s-workspaces/models" configure
+# 1. Plan the KubeRay prerequisite and review it; the summary prints its plan ID.
+python3 -B scripts/platform.py --config ../models-environment.json --workspace "$HOME/local-k8s-workspaces/models" prerequisites --component kuberay
+# 2. After authorizing that plan:
+python3 -B scripts/platform.py --config ../models-environment.json --workspace "$HOME/local-k8s-workspaces/models" prerequisites --component kuberay --plan-id PREREQUISITE_PLAN_ID --execute
+# 3. Plan the bootstrap stage; review its changes and note its own plan ID.
+python3 -B scripts/platform.py --config ../models-environment.json --workspace "$HOME/local-k8s-workspaces/models" plan --stage 00-bootstrap
+python3 -B scripts/platform.py --config ../models-environment.json --workspace "$HOME/local-k8s-workspaces/models" apply --stage 00-bootstrap --plan-id BOOTSTRAP_PLAN_ID
+# 4. After authorizing that bootstrap plan:
+python3 -B scripts/platform.py --config ../models-environment.json --workspace "$HOME/local-k8s-workspaces/models" apply --stage 00-bootstrap --plan-id BOOTSTRAP_PLAN_ID --execute
+# 5. Read-only checks.
+python3 -B scripts/platform.py --config ../models-environment.json --workspace "$HOME/local-k8s-workspaces/models" verify
+```
+
+`PREREQUISITE_PLAN_ID` and `BOOTSTRAP_PLAN_ID` are different IDs from different reviews; each needs its own authorization. The bootstrap stage creates the application and validation namespaces and the Serve client egress rule that lets labeled Pods there call Ray Serve on port 8000.
+
+To add KubeRay to an existing environment, add `"kuberay": {"enabled": true}` to its configuration and run steps 1–5 with its existing workspace. The prerequisite plan contains only KubeRay objects. The bootstrap plan is still needed: it adds the Serve client egress rule to the application and validation namespaces and leaves the rest of the stage unchanged. The model project deploys its `RayService` into the reported namespace, `<environment_id>-ray` by default. See the [KubeRay guide](references/kuberay.md) for reuse rules, network isolation, capacity, and the handoff.
+
 To use the project through an agent, point it to [SKILL.md](SKILL.md). Creating or unpacking this folder does not install the skill globally.
 
 ## Validation
@@ -188,7 +215,7 @@ Pull requests targeting `main` run the `CI` workflow. Its `Tests` job runs the o
 
 Required checks and review rules are GitHub repository settings. They are not defined by this workflow. The workflow alone does not block merges.
 
-On 2026-11-28 the current build passed **253 offline tests** on Python `3.13.13`. Prerequisite, cluster, acceptance, and recovery tests use fake Kubernetes, Minikube, Docker, and package tools. The most recent native Terraform run (2026-11-23) passed **20 configuration profiles and 71 stage instances**, with no errors or warnings, on Terraform `1.15.8` and Kubernetes provider `2.38.0`.
+On 2026-12-07 the current build passed **307 offline tests** on Python `3.13.13`. Prerequisite, KubeRay, cluster, acceptance, and recovery tests use fake Kubernetes, Minikube, Docker, and package tools. The most recent native Terraform run (2026-12-07) passed **22 configuration profiles and 78 stage instances**, with no errors or warnings, on Terraform `1.15.8` and Kubernetes provider `2.38.0`. KubeRay has offline evidence only; its live acceptance is pending.
 
 Live deployment of every stage passed readiness checks on a three-node krunkit profile on 2026-11-22 and 2026-11-23. Live functional acceptance is pending. The [validation report](references/validation.md) records each check with its date and scope.
 
@@ -217,6 +244,7 @@ The validator needs a Terraform release whose `validate` command supports `-var-
 | [Small local training guide](references/local-training.md) | Small defaults, existing CSI, worker placement, and data preservation. |
 | [Operations guide](references/operations.md) | Command effects, deployment order, credentials, and verification. |
 | [Prerequisite guide](references/prerequisites.md) | Dependency plans, reuse, installation, local OpenSSL, and recovery. |
+| [KubeRay guide](references/kuberay.md) | KubeRay release, reuse rules, Ray namespace isolation, capacity, evidence, and the model-project handoff. |
 | [I/O and subprocess reference](references/io.md) | Private file handling, locks, command environments, and timeouts. |
 | [Design notes](references/design.md) | Architecture, ownership, and scope decisions. |
 | [Validation report](references/validation.md) | Observed results and evidence. |

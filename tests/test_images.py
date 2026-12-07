@@ -39,6 +39,33 @@ class ImageTests(unittest.TestCase):
         self.assertIn(f"--prometheus-config-reloader={reloader}", container["args"])
         self.assertNotIn("0.95.1", json.dumps(bundle))
 
+    # Inputs: none. Outputs: assertions. Purpose: keep the KubeRay bundle on its recorded pin,
+    # scoped to one watched namespace, with no cluster-wide RBAC. Dependencies: kuberay.json.
+    def test_kuberay_bundle_is_pinned_and_namespace_scoped(self):
+        path = ROOT / "assets" / "prerequisites" / "kuberay.json"
+        record = VERSIONS["prerequisites"]["kuberay"]
+        self.assertEqual(prerequisites.sha256(path), record["sha256"])
+        bundle = read_json(path)
+        self.assertEqual(bundle["version"], record["version"])
+        self.assertEqual(bundle["source"]["sha256"], record["source"]["sha256"])
+        kinds = [item["kind"] for item in bundle["items"]]
+        self.assertNotIn("ClusterRole", kinds)
+        self.assertNotIn("ClusterRoleBinding", kinds)
+        self.assertNotIn("MutatingWebhookConfiguration", kinds)
+        self.assertEqual(
+            sorted(item["metadata"]["name"] for item in bundle["items"]
+                   if item["kind"] == "CustomResourceDefinition"),
+            ["rayclusters.ray.io", "raycronjobs.ray.io", "rayjobs.ray.io", "rayservices.ray.io"],
+        )
+        deployment = next(item for item in bundle["items"] if item["kind"] == "Deployment")
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["image"], VERSIONS["images"]["kuberay_operator"]["reference"])
+        self.assertEqual(
+            container["args"][:2], ["--watch-namespace", "__NAMESPACE__"]
+        )
+        self.assertEqual(container["resources"]["requests"], {"cpu": "100m", "memory": "128Mi"})
+        self.assertFalse(any("helm.sh/chart" in json.dumps(item["metadata"]) for item in bundle["items"]))
+
     # Inputs: arm64 nodes and an image recorded as amd64-only. Outputs: a blocked check naming it.
     # Purpose: catch platform-specific pins before any Pod is created. Dependencies: runtime gate.
     def test_node_platform_gate_names_unsupported_images(self):

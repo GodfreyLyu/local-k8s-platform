@@ -75,7 +75,7 @@ The standalone Terraform validator uses a separate subprocess wrapper. Its envir
 
 ## Ownership and integration
 
-The skill manages its dedicated namespaces, identities, policies, data services, optional storage, and monitoring objects. It can also create missing Strimzi and Prometheus prerequisites through a reviewed plan. Existing Minikube, CNI, Strimzi, Prometheus, Grafana, Alertmanager, and Argo CD keep their owners. The skill does not adopt or deploy application resources.
+The skill manages its dedicated namespaces, identities, policies, data services, optional storage, and monitoring objects. It can also create missing Strimzi, Prometheus, and KubeRay prerequisites through a reviewed plan. Existing Minikube, CNI, Strimzi, Prometheus, KubeRay, Grafana, Alertmanager, and Argo CD keep their owners. The skill does not adopt or deploy application resources.
 
 A saved Terraform plan applies the diff it recorded without re-reading live objects. Stage reviews require the same UID and resource version on both sides of Terraform refresh before recording a configuration fingerprint. Before applying a saved plan, the runtime compares that fingerprint to detect out-of-band configuration changes under the same UID. Apply writes the stage report for the current plan before Terraform starts, so an interrupted run cannot leave an older `applied` result standing.
 
@@ -92,6 +92,16 @@ The GPU plugin is a Terraform stage, not a prerequisite. This environment owns i
 The plugin needs privileged host access. Only the dedicated `<environment_id>-gpu` namespace is privileged; the bootstrap namespaces stay restricted. Node selection is explicit, like storage nodes, because nodes without the render device would fail the hostPath mount. Capacity forecasts pin each plugin Pod to its node.
 
 The smoke Pod stays outside Terraform state, as in the reference design. The `gpu-smoke` action creates it and always deletes it by UID. Its report counts as evidence only for the current cluster and plugin generation. See [GPU device plugin](gpu.md).
+
+## KubeRay Operator
+
+KubeRay is a prerequisite, not a Terraform stage, like Strimzi and Prometheus Operator. Its CRDs are cluster-scoped and shared by every Operator in the cluster, so they stay outside Terraform state and use the same create-only, reviewed path. A new installation runs the official v1.8.0 manifests rendered for one watched namespace: namespaced Roles, no cluster RBAC, and no webhooks.
+
+The prerequisite plan is the single owner of the Ray namespace. It creates the namespace together with its Pod Security label and NetworkPolicies, so isolation exists before the Operator starts. `00-bootstrap` only refers to the namespace by name in a client egress rule for the application and validation namespaces. Configuration rejects a Ray namespace that any other managed or reused component uses.
+
+Reuse follows the effective watch scope, not the Operator's location: one compatible, ready v1.8.x Operator that watches the Ray namespace is reused and keeps its owner. The scope is read the way the process sees it, after Go flag parsing and Kubernetes `$(VAR)` expansion; a scope that cannot be established blocks before reuse or installation is chosen. Digest-qualified images are trusted only by known digests. One isolation check serves planning, `inspect`, `verify`, and the interface contract, so an external namespace is never reported as isolated without evidence and weakened owned isolation is drift. Two Operators that would both reconcile the namespace, an unverifiable scope, an older release, foreign CRDs without an Operator, and shared CRDs with a different schema all block. v1.8 is the minimum because Ray 2.61 enables token authentication by default and only v1.8 disables it for clusters without `authOptions`.
+
+The skill prepares an isolated place to run Ray, not a Ray workload. Ray Pods may talk to each other and DNS, receive dashboard calls from the Operator, and receive HTTP on port 8000 from labeled clients. Database and Kafka access, external egress, Kubernetes API access for the autoscaler, model weights, and GPU requests stay with the model project and need their own review. Operator readiness, Prometheus scrape health, and model GPU execution are reported as separate capabilities. See [KubeRay](kuberay.md).
 
 ## Cluster creation
 
@@ -131,7 +141,7 @@ After a failure, stop writes and report what completed. Inspect the current stat
 
 Offline tests cover configuration, workspace creation, state isolation, plan integrity, command effects, credentials, and checks for the selected components. They use fake external tools where needed. Terraform formatting and provider validation check the packaged assets.
 
-The latest native validation run (2026-11-23) passed 71 stage instances across 20 profiles, including existing-CSI storage and both GPU profiles. This checks static Terraform and provider schemas, not deployed services. See [build validation](validation.md) for the evidence and remaining limits.
+The latest native validation run (2026-12-07) passed 78 stage instances across 22 profiles, including existing-CSI storage, both GPU profiles, and both KubeRay profiles. This checks static Terraform and provider schemas, not deployed services. See [build validation](validation.md) for the evidence and remaining limits.
 
 `verify` reads baseline readiness per object and stays read-only. It also reads actual Prometheus targets, samples, and rules when the API server pod proxy allows it. Functional results stay separate from baseline results.
 

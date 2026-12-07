@@ -85,7 +85,7 @@ def configure(config, workspace):
                 target.chmod(0o600)
         write_json(destination / "environment.auto.tfvars.json", {"environment": config})
     write_json(saved, config)
-    interfaces = connection_contract(config)
+    interfaces = connection_contract(config, workspace)
     write_json(workspace / "reports" / "interfaces.json", interfaces)
     return {
         "status": "configured",
@@ -97,9 +97,10 @@ def configure(config, workspace):
     }
 
 
-# Inputs: normalized config. Outputs: non-sensitive application integration contract.
-# Purpose: provide consistent endpoints and credential references. Dependencies: naming contract.
-def connection_contract(config):
+# Inputs: normalized config and optional workspace. Outputs: non-sensitive application integration
+# contract. Purpose: provide consistent endpoints and credential references, plus the latest observed
+# KubeRay isolation evidence. Dependencies: naming contract and reports/kuberay-isolation.json.
+def connection_contract(config, workspace=None):
     derived = config["derived"]
     result = {
         "application_namespace": config["application"]["namespace"],
@@ -137,6 +138,30 @@ def connection_contract(config):
             "container_resources": {"requests": {resource: "1"}, "limits": {resource: "1"}},
             "sharing": "Slots share one render device without GPU memory isolation.",
         }
+    if config["kuberay"]["enabled"]:
+        # The model project owns its image, RayService and HTTP endpoint in this namespace.
+        result["kuberay"] = {
+            "namespace": derived["kuberay_namespace"],
+            "apis": ["ray.io/v1 RayService", "ray.io/v1 RayCluster"],
+            "operator": "KubeRay v1.8.x (packaged v1.8.0 or a reused compatible Operator)",
+            "pod_security": "restricted; set a restricted securityContext on Ray containers",
+            "serve_port": derived["ray_serve_port"],
+            "client_pod_labels": {derived["ray_serve_access_label"]: "true"},
+            "client_namespaces": [
+                config["application"]["namespace"],
+                derived["validation_namespace"],
+            ],
+            "network": (
+                "Ray Pods reach other Ray Pods and DNS only. PostgreSQL, Kafka, the Kubernetes "
+                "API and external egress need a separate reviewed policy."
+            ),
+            "not_granted": ["database credentials", "Kafka credentials"],
+            # Isolation is a live observation; never claim it before planning or inspection saw it.
+            "isolation": {"state": "not-observed"},
+        }
+        evidence = workspace / "reports" / "kuberay-isolation.json" if workspace else None
+        if evidence is not None and evidence.is_file():
+            result["kuberay"]["isolation"] = read_json(evidence)
     return result
 
 
@@ -174,7 +199,7 @@ def arguments(argv=None):
     apply.add_argument("--execute", action="store_true")
     prerequisites = actions.add_parser("prerequisites")
     prerequisites.add_argument(
-        "--component", choices=("all", "strimzi", "monitoring", "openssl"), default="all"
+        "--component", choices=("all", "strimzi", "monitoring", "kuberay", "openssl"), default="all"
     )
     prerequisites.add_argument("--plan-id")
     prerequisites.add_argument("--execute", action="store_true")
@@ -275,9 +300,12 @@ def main(argv=None):
         if args.action in {"backup", "restore"} and not config["postgres"]["enabled"]:
             raise ValueError(f"The {args.action} action requires postgres.enabled")
         if args.action == "prerequisites" and args.component != "all":
-            component = {"strimzi": "kafka", "monitoring": "monitoring", "openssl": "postgres"}[
-                args.component
-            ]
+            component = {
+                "strimzi": "kafka",
+                "monitoring": "monitoring",
+                "kuberay": "kuberay",
+                "openssl": "postgres",
+            }[args.component]
             if not config[component]["enabled"]:
                 raise ValueError("The requested prerequisite component is disabled")
         if args.action == "acceptance" and not config[args.component]["enabled"]:

@@ -82,6 +82,15 @@ elif verb in ("wait", "rollout"):
 elif verb == "get" and arguments[1] == "--raw":
     if arguments[2] == "/version":
         print(json.dumps({"gitVersion": "v1.37.0"}))
+    elif "/proxy/api/v1/" in arguments[2]:
+        # Prometheus HTTP API through the API server pod proxy: targets come from the fixture.
+        query = arguments[2].split("/proxy/api/v1/", 1)[1]
+        data = (
+            {"activeTargets": state.get("prometheus_targets", [])} if query.startswith("targets")
+            else {"groups": []} if query.startswith("rules")
+            else {"resultType": "vector", "result": []}
+        )
+        print(json.dumps({"status": "success", "data": data}))
     else:
         print(json.dumps({"node": {"memory": {"availableBytes": state.get("free_memory_mib", 8192) * 1048576}, "fs": {"availableBytes": 65536 * 1048576}}}))
 elif verb == "get":
@@ -136,7 +145,9 @@ else:
 """
 
 
-class PrerequisiteTests(unittest.TestCase):
+class PrerequisiteHarness(unittest.TestCase):
+    """Fake tools, cluster fixture and CLI helpers shared by prerequisite test modules."""
+
     # Inputs: none. Outputs: private fake tool directory and cluster fixture.
     # Purpose: isolate every test from real tools, data and Kubernetes. Dependencies: tempfile and environment patching.
     def setUp(self):
@@ -307,6 +318,8 @@ class PrerequisiteTests(unittest.TestCase):
                 document["metadata"]["labels"] = {}
             self.add(document)
 
+
+class PrerequisiteTests(PrerequisiteHarness):
     # Inputs: none. Outputs: assertions about preview and complete installation.
     # Purpose: prove pinned Strimzi setup and normal inspection work through fake kubectl. Dependencies: full CLI workflow.
     def test_strimzi_plan_execute_and_inspect(self):

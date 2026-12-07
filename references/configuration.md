@@ -40,8 +40,10 @@ The configuration path is expanded and resolved before reading. Relative kubecon
 | `storage.class` | Explicit class name, required for reuse. There is no default-class fallback. |
 | `storage.nodes` | Selected volume nodes. Required for `csi` and `create`. The same names constrain PostgreSQL and Kafka Pod placement. |
 | `gpu.enabled` / `gpu.nodes` / `gpu.slots` | Select the GPU device plugin stage, the nodes that expose the krunkit render device, and allocation slots per node (1–16, default 1). See [GPU device plugin](gpu.md). |
+| `kuberay.enabled` | Select the KubeRay Operator prerequisite for a model project's `RayService`. Default `false`; omitting it keeps earlier behavior. See [KubeRay](kuberay.md). |
+| `kuberay.namespace` | Namespace for `RayService` objects. Default `<environment_id>-ray`. It must differ from the application, data, validation, GPU, storage, Kafka, monitoring, `default`, and `kube-*` namespaces. |
 | `network.dns_namespace` / `network.dns_labels` | Actual DNS Pod location and selector used by egress policy. |
-| `network.api_server_cidrs` | Reviewed IPv4 `/32` addresses for the API Service and endpoints. Used for operator egress. |
+| `network.api_server_cidrs` | Reviewed IPv4 `/32` addresses for the API Service and endpoints. Used for Strimzi and packaged KubeRay Operator egress. |
 | `budget.max_memory_requests_mib` | Maximum service and managed prerequisite memory requests, excluding externally reused services. |
 | `budget.min_disk_free_mib` | Required free disk headroom used by preflight. |
 
@@ -74,7 +76,7 @@ Keep passwords, private keys, connection strings with credentials, and shell com
 
 ## Supported combinations
 
-Enable PostgreSQL, Kafka, the GPU device plugin, or any combination. Monitoring covers the data services you enable. A GPU-only environment must disable monitoring and keep `storage.mode=reuse`; it needs no StorageClass. A disabled component adds no stage, credential requirement, or required runtime check.
+Enable PostgreSQL, Kafka, the GPU device plugin, KubeRay, or any combination. Monitoring covers the data services you enable. A GPU-only or KubeRay-only environment must disable monitoring and keep `storage.mode=reuse`; it needs no StorageClass. A disabled component adds no stage, credential requirement, or required runtime check. KubeRay adds no Terraform stage; with it enabled, `00-bootstrap` adds one client egress rule.
 
 | Selection | Prerequisites and behavior |
 |---|---|
@@ -86,6 +88,7 @@ Enable PostgreSQL, Kafka, the GPU device plugin, or any combination. Monitoring 
 | Created storage | Separate Local Path provisioner on selected nodes, with its own non-default class. Existing classes and volumes remain unchanged. |
 | Existing CSI | A new class using the current Minikube CSI Hostpath driver. No extra storage controller is installed. |
 | GPU | A privileged plugin DaemonSet in its own namespace on the selected nodes. New clusters require the `krunkit` driver. |
+| KubeRay | Reuse a compatible KubeRay v1.8.x Operator that watches `kuberay.namespace`, or prepare a namespaced v1.8.0 Operator, the `ray.io` CRDs, and an isolated restricted namespace. See [environment.kuberay.example.json](../assets/environment.kuberay.example.json). |
 
 This version does not start, restart, or resize clusters. It recreates or deletes only a profile this workspace created, through a separately reviewed `cluster --overwrite` or `delete` plan. It does not support HTTPS ingress, CNPG, replication, failover, object storage, WAL/PITR, operator upgrades, or application releases. Adding a field to the JSON cannot enable them.
 
@@ -99,6 +102,7 @@ This version does not start, restart, or resize clusters. It recreates or delete
 | Kafka | `<environment_id>-kafka` |
 | Default application namespace | `<environment_id>-app` |
 | GPU namespace / plugin | `<environment_id>-gpu` / `<environment_id>-gpu-device-plugin` |
+| Ray namespace (`kuberay.namespace` default) | `<environment_id>-ray` |
 
 Managed resources carry two labels:
 
@@ -127,6 +131,8 @@ The platform creates database accounts, Kafka topics and ACLs, storage, and infr
 PostgreSQL provides a stable Service. Clients use `sslmode=verify-full`. Kafka uses internal TLS, client certificates, and named topics and consumer groups. One Kafka node cannot replicate data across brokers. One PostgreSQL StatefulSet does not provide database failover.
 
 With GPU enabled, the handoff adds the resource name `devic.es/dri`, the selected nodes, and slots per node. Containers request it with `resources.requests` and `resources.limits` of `devic.es/dri: 1`.
+
+With KubeRay enabled, the handoff adds the Ray namespace, the served `ray.io/v1` APIs, the restricted Pod Security level, the Serve port 8000, and the client label `local-k8s-platform/access-ray-serve=true`. Ray Pods receive no database or Kafka access. The model project owns its RayService, image, and endpoint. See [KubeRay handoff](kuberay.md#handoff-to-the-model-project).
 
 The handoff includes endpoints, account names, public CA references, application-local Secrets, and required network-policy labels:
 
