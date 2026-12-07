@@ -59,6 +59,7 @@ DEFAULTS = {
     },
     "storage": {"mode": "reuse", "class": "", "nodes": []},
     "gpu": {"enabled": False, "nodes": [], "slots": 1},
+    "kuberay": {"enabled": False, "namespace": ""},
     "network": {
         "dns_namespace": "kube-system",
         "dns_labels": {"k8s-app": "kube-dns"},
@@ -76,6 +77,9 @@ GPU_RESOURCE = "devic.es/dri"
 GPU_DEVICE = "/dev/dri/renderD128"
 GPU_MAX_SLOTS = 16
 GPU_PLUGIN_MEMORY_MIB = 32
+# Pods with this label in the application and validation namespaces may call Ray Serve over HTTP.
+RAY_SERVE_ACCESS_LABEL = "local-k8s-platform/access-ray-serve"
+RAY_SERVE_PORT = 8000
 
 
 # Inputs: user mapping, default mapping, field path. Outputs: merged configuration.
@@ -238,12 +242,12 @@ def load_config(path):
     }:
         raise ValueError("The application namespace must be dedicated to this environment")
     data_services = config["postgres"]["enabled"] or config["kafka"]["enabled"]
-    gpu = config["gpu"]
-    if not data_services and not gpu["enabled"]:
-        raise ValueError("Enable at least PostgreSQL, Kafka or the GPU device plugin")
+    gpu, kuberay = config["gpu"], config["kuberay"]
+    if not data_services and not gpu["enabled"] and not kuberay["enabled"]:
+        raise ValueError("Enable at least PostgreSQL, Kafka, the GPU device plugin or KubeRay")
     if not data_services and config["monitoring"]["enabled"]:
         raise ValueError(
-            "Monitoring covers PostgreSQL and Kafka; disable it for a GPU-only environment"
+            "Monitoring covers PostgreSQL and Kafka; disable it for a GPU-only or KubeRay-only environment"
         )
     for component in ("kafka", "monitoring"):
         identifier(config[component]["namespace"], DNS, f"{component}.namespace")
@@ -277,6 +281,17 @@ def load_config(path):
     for component in ("kafka", "monitoring"):
         if config[component]["enabled"] and config[component]["namespace"] in managed_namespaces:
             raise ValueError("Reused infrastructure namespaces cannot also be managed namespaces")
+    # The prerequisite plan owns this namespace; bootstrap only names it in client egress rules.
+    # A saved configuration carries the resolved default, so it is accepted while disabled.
+    kuberay["namespace"] = kuberay["namespace"] or f"{env}-ray"
+    identifier(kuberay["namespace"], DNS, "kuberay.namespace")
+    if kuberay["enabled"] and (
+        kuberay["namespace"] in managed_namespaces | {f"{env}-gpu", f"{env}-storage"}
+        or kuberay["namespace"]
+        in {config["kafka"]["namespace"], config["monitoring"]["namespace"], "default"}
+        or kuberay["namespace"].startswith("kube-")
+    ):
+        raise ValueError("kuberay.namespace must be dedicated to Ray workloads")
     if storage["mode"] != "reuse" and not storage["nodes"]:
         raise ValueError("Creating storage requires explicitly selected node names")
     for node in storage["nodes"]:
@@ -424,6 +439,9 @@ def load_config(path):
         "gpu_plugin_name": f"{env}-gpu-device-plugin",
         "gpu_resource": GPU_RESOURCE,
         "gpu_device": GPU_DEVICE,
+        "kuberay_namespace": kuberay["namespace"],
+        "ray_serve_access_label": RAY_SERVE_ACCESS_LABEL,
+        "ray_serve_port": RAY_SERVE_PORT,
         "labels": {
             "app.kubernetes.io/managed-by": "local-k8s-platform",
             "local-k8s-platform/environment": env,

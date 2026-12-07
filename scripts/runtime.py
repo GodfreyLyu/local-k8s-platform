@@ -75,6 +75,10 @@ ACCEPTANCE_ITEMS = {
     "alert_delivery": "Isolated alert route and receiver delivery",
     "network_policy_allowed": "Authorized cross-Pod NetworkPolicy traffic, including DNS",
     "network_policy_denied": "Unauthorized cross-Pod traffic rejected by NetworkPolicy",
+    "kuberay_operator_scrape": "Prometheus scrapes the KubeRay Operator metrics endpoint",
+    "kuberay_namespace_isolation": "Ray namespace Pod Security and NetworkPolicy isolation are in place",
+    "ray_service_http": "A model-project RayService answers HTTP predictions",
+    "ray_gpu_execution": "A Ray worker requesting devic.es/dri runs the model on the GPU",
 }
 
 
@@ -560,13 +564,15 @@ def _api_peers(config: dict) -> set[str]:
             "Actual API Service and endpoint IPv4 addresses are required for restrictive Operator egress."
         )
     if not ports or not ports.issubset({443, 8443}):
-        raise RuntimeError("The Kafka profile permits only discovered API endpoint ports 443/8443.")
+        raise RuntimeError(
+            "Restrictive Operator egress permits only discovered API endpoint ports 443/8443."
+        )
     return {f"{address}/32" for address in addresses}
 
 
 # Inputs: resolved configuration. Outputs: pinned image keys this configuration may deploy.
 # Purpose: scope architecture checks to enabled components. Dependencies: versions.json image keys.
-def _required_images(config: dict) -> list[str]:
+def _required_images(config: dict, packaged_kuberay: bool = True) -> list[str]:
     images = []
     if config["storage"]["mode"] == "create":
         images += ["local_path", "storage_helper"]
@@ -580,12 +586,19 @@ def _required_images(config: dict) -> list[str]:
     if config["gpu"]["enabled"]:
         # The smoke-test Pod reuses the pinned BusyBox helper image.
         images += ["gpu_device_plugin", "storage_helper"]
+    if config["kuberay"]["enabled"] and packaged_kuberay:
+        # Model images belong to the later RayService; a reused Operator runs its own build, so
+        # only an installed or resumed packaged Operator needs the pinned image.
+        images.append("kuberay_operator")
     return list(dict.fromkeys(images))
 
 
-# Inputs: resolved configuration and node objects. Outputs: check result and safe detail.
-# Purpose: block plans whose pinned images cannot run on the nodes. Dependencies: recorded image platforms.
-def _image_platforms(config: dict, nodes: list[dict]) -> tuple[bool, dict]:
+# Inputs: resolved configuration, node objects and whether the packaged KubeRay image will run.
+# Outputs: check result and safe detail. Purpose: block plans whose pinned images cannot run on
+# the nodes. Dependencies: recorded image platforms.
+def _image_platforms(
+    config: dict, nodes: list[dict], packaged_kuberay: bool = True
+) -> tuple[bool, dict]:
     platforms = sorted(
         {
             f"{node['status']['nodeInfo']['operatingSystem']}/{node['status']['nodeInfo']['architecture']}"
@@ -595,7 +608,7 @@ def _image_platforms(config: dict, nodes: list[dict]) -> tuple[bool, dict]:
     # Any node may host a Pod, so every pinned image must support every node platform.
     unsupported = {
         name: [item for item in platforms if item not in IMAGES[name]["platforms"]]
-        for name in _required_images(config)
+        for name in _required_images(config, packaged_kuberay)
     }
     unsupported = {name: missing for name, missing in unsupported.items() if missing}
     return not unsupported, {"node_platforms": platforms, "unsupported_images": unsupported}
@@ -610,6 +623,7 @@ def inspect(
     check_dependencies: bool = True,
     stage: str | None = None,
     workloads: list[dict] | None = None,
+    packaged_kuberay: bool | None = None,
 ) -> dict:
     report = {
         "captured_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -666,7 +680,13 @@ def inspect(
             bool(nodes) and all(_condition(item) for item in nodes),
             {"nodes": [item["metadata"]["name"] for item in nodes]},
         )
-        _check(report, "image_platforms", *_image_platforms(config, nodes))
+        if packaged_kuberay is None:
+            packaged_kuberay = False
+            if config["kuberay"]["enabled"]:
+                from prerequisites import packaged_kuberay_image
+
+                packaged_kuberay = packaged_kuberay_image(config)
+        _check(report, "image_platforms", *_image_platforms(config, nodes, packaged_kuberay))
         measurements = []
         for node in nodes:
             name = node["metadata"]["name"]
@@ -751,10 +771,22 @@ def inspect(
                         True,
                         "Compatible installation is ready.",
                     )
-        if (
-            check_dependencies
-            and config["kafka"]["enabled"]
-            and (stage is None or stage in {"31-kafka", "40-monitoring"})
+        managed_ray_operator = False
+        if check_dependencies and config["kuberay"]["enabled"] and stage is None:
+            from prerequisites import kuberay_status
+
+            status, _ = kuberay_status(config)
+            _check(report, "kuberay_installation", not status["blockers"], status)
+            _record_kuberay_isolation(workspace, status["isolation"])
+            # This environment's Ray namespace policies restrict any Operator running inside it.
+            namespace = config["derived"]["kuberay_namespace"]
+            managed_ray_operator = status["namespace"] == "owned" and (
+                (status["operator"] or {}).get("object", "").startswith(namespace + "/")
+            )
+        if check_dependencies and (
+            (config["kafka"]["enabled"] and (stage is None or stage in {"31-kafka", "40-monitoring"}))
+            # The packaged KubeRay Operator's egress policy allows only the configured API addresses.
+            or managed_ray_operator
         ):
             required_peers = _api_peers(config)
             _check(
@@ -1775,13 +1807,12 @@ def _prometheus_api(config: dict, base: str, path: str) -> tuple[object, str | N
     return document.get("data"), None
 
 
-# Inputs: resolved configuration. Outputs: acceptance entries for targets, samples and rules.
-# Purpose: compare actual scrape and rule state with the enabled components, or keep each item
-# pending with the reason Prometheus could not be read. Dependencies: prerequisites._prometheus, kubectl.
-def _prometheus_checks(config: dict) -> list[dict]:
+# Inputs: resolved configuration. Outputs: (API path prefix, None) or (None, pending reason).
+# Purpose: locate one readable, unsharded Prometheus behind the API server pod proxy.
+# Dependencies: prerequisites._prometheus, kubectl GET.
+def _prometheus_base(config: dict) -> tuple[str | None, str | None]:
     from prerequisites import _prometheus
 
-    names = ("prometheus_targets", "prometheus_samples", "prometheus_rules")
     try:
         instance = _prometheus(config)
         reason = None if instance else "No compatible Prometheus instance was found."
@@ -1790,14 +1821,143 @@ def _prometheus_checks(config: dict) -> list[dict]:
     except RuntimeError as error:
         instance, reason = None, str(error)
     if instance is None:
-        return [_acceptance(name, "pending", reason) for name in names]
+        return None, reason
     shards = instance.get("spec", {}).get("shards") or 1
     if shards > 1:
-        reason = f"Prometheus has {shards} shards; verification requires evidence across all shards."
-        return [_acceptance(name, "pending", reason) for name in names]
+        return None, f"Prometheus has {shards} shards; verification requires evidence across all shards."
     namespace = instance["metadata"]["namespace"]
     pod = f"prometheus-{instance['metadata']['name']}-0"
-    base = f"/api/v1/namespaces/{namespace}/pods/http:{pod}:9090/proxy/api/v1/"
+    return f"/api/v1/namespaces/{namespace}/pods/http:{pod}:9090/proxy/api/v1/", None
+
+
+# Inputs: workspace and KubeRay isolation evidence. Outputs: none. Purpose: carry the latest
+# observed isolation into reports/kuberay-isolation.json and the application interface record, so
+# the handoff never claims isolation that was not observed. Dependencies: private JSON reports.
+def _record_kuberay_isolation(workspace: Path, isolation: dict) -> None:
+    evidence = {**isolation, "observed_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+    write_json(workspace / "reports" / "kuberay-isolation.json", evidence)
+    path = workspace / "reports" / "interfaces.json"
+    if path.exists():
+        interfaces = read_json(path)
+        if "kuberay" in interfaces:
+            interfaces["kuberay"]["isolation"] = evidence
+            write_json(path, interfaces)
+
+
+# Inputs: resolved configuration. Outputs: (name, passed, detail) per KubeRay readiness item, the
+# read-only status and the covering Operator. Purpose: report the target namespace and its
+# isolation, Operator rollout, effective watch scope and each served Ray API separately.
+# Dependencies: prerequisites.kuberay_status.
+def _kuberay_checks(config: dict) -> tuple[list[tuple], dict, dict | None]:
+    from prerequisites import kuberay_status
+
+    status, objects = kuberay_status(config)
+    namespace, operator = status["target_namespace"], status["operator"]
+    scope = status["watch_scope"] or []
+    isolation = status["isolation"]
+    checks = [
+        (
+            "kuberay_namespace",
+            status["namespace"] != "missing" and isolation["state"] not in {"drift", "incomplete"},
+            {"namespace": namespace, "state": status["namespace"], "isolation": isolation},
+        ),
+        (
+            "kuberay_operator",
+            bool(operator) and operator["rollout"] == "available"
+            and not any(
+                item.startswith(("Operator ", "Deployment ")) for item in status["blockers"]
+            ),
+            operator or {"state": "missing-or-ambiguous", "blockers": status["blockers"]},
+        ),
+        (
+            "kuberay_watch_scope",
+            bool(operator) and ("*" in scope or namespace in scope),
+            {"watch_scope": scope, "target_namespace": namespace},
+        ),
+    ]
+    checks += [
+        (f"kuberay_api:{name}", state == "served", {"state": state})
+        for name, state in status["apis"].items()
+    ]
+    deployment = next(
+        (item for item in objects if item.get("kind") == "Deployment"
+         and operator and f"{item['metadata']['namespace']}/{item['metadata']['name']}"
+         == operator["object"]),
+        None,
+    )
+    return checks, status, deployment
+
+
+# Inputs: KubeRay isolation evidence. Outputs: one acceptance entry. Purpose: an owned namespace
+# that matches the reviewed policies, or an external one with verified controls, passes; external
+# namespaces without them stay pending; drift fails. Traffic itself is a separate item.
+def _kuberay_isolation(isolation: dict) -> dict:
+    name = "kuberay_namespace_isolation"
+    state = isolation["state"]
+    if state in {"managed", "external-verified"}:
+        return _acceptance(name, "pass", isolation)
+    if state == "external-unverified":
+        return _acceptance(name, "pending", isolation)
+    return _acceptance(name, "fail" if state in {"drift", "incomplete"} else "pending", isolation)
+
+
+# Inputs: resolved configuration, KubeRay status and the covering Operator Deployment. Outputs: one
+# acceptance entry. Purpose: count only Prometheus targets that scrape the Operator container's
+# metrics port on a Running Pod of that Deployment; anything less stays pending.
+# Dependencies: prerequisites.kuberay_metrics_endpoints, _prometheus_base, _prometheus_api.
+def _kuberay_scrape(config: dict, status: dict, deployment: dict | None) -> dict:
+    from prerequisites import kuberay_metrics_endpoints
+
+    name = "kuberay_operator_scrape"
+    if not config["monitoring"]["enabled"]:
+        return _acceptance(name, "pending", "Monitoring is disabled in this environment.")
+    if not status["operator"] or deployment is None:
+        return _acceptance(name, "pending", "No single KubeRay Operator watches the Ray namespace.")
+    endpoints = kuberay_metrics_endpoints(config, deployment)
+    if not endpoints:
+        return _acceptance(
+            name,
+            "pending",
+            "No Running Pod of the Operator Deployment with a known metrics port was found.",
+        )
+    base, reason = _prometheus_base(config)
+    targets, reason = (None, reason) if reason else _prometheus_api(
+        config, base, "targets?state=active"
+    )
+    if reason:
+        return _acceptance(name, "pending", reason)
+    namespace = deployment["metadata"]["namespace"]
+    wanted = {(item["pod"], item["address"]) for item in endpoints}
+    health = {}
+    for target in targets.get("activeTargets", []):
+        labels = target.get("labels", {})
+        address = urllib.parse.urlparse(target.get("scrapeUrl", "")).netloc or (
+            target.get("discoveredLabels", {}).get("__address__")
+        )
+        if labels.get("namespace") == namespace and (labels.get("pod"), address) in wanted:
+            health[f"{labels['pod']} {address}"] = target.get("health")
+    if not health:
+        return _acceptance(
+            name,
+            "pending",
+            {
+                "reason": "No Prometheus target scrapes the Operator metrics endpoint; add a "
+                "PodMonitor or ServiceMonitor for it explicitly.",
+                "endpoints": sorted(f"{pod} {address}" for pod, address in wanted),
+            },
+        )
+    passed = all(value == "up" for value in health.values())
+    return _acceptance(name, "pass" if passed else "fail", {"targets": health})
+
+
+# Inputs: resolved configuration. Outputs: acceptance entries for targets, samples and rules.
+# Purpose: compare actual scrape and rule state with the enabled components, or keep each item
+# pending with the reason Prometheus could not be read. Dependencies: prerequisites._prometheus, kubectl.
+def _prometheus_checks(config: dict) -> list[dict]:
+    names = ("prometheus_targets", "prometheus_samples", "prometheus_rules")
+    base, reason = _prometheus_base(config)
+    if reason:
+        return [_acceptance(name, "pending", reason) for name in names]
     targets, reason = _prometheus_api(config, base, "targets?state=active")
     if reason:
         entries = [_acceptance("prometheus_targets", "pending", reason)]
@@ -1969,6 +2129,39 @@ def verify(config: dict, workspace: Path) -> dict:
             functional += _prometheus_checks(config)
             functional.append(
                 _acceptance("alert_delivery", "pending", "Needs an isolated route and receiver.")
+            )
+        if config["kuberay"]["enabled"]:
+            try:
+                checks, status, deployment = _kuberay_checks(config)
+            except ReadError as error:
+                checks = [("kuberay_installation", False, {"state": error.reason, "reason": str(error)})]
+                status, deployment = {"operator": None, "isolation": None}, None
+            for name, passed, detail in checks:
+                _check(report, name, passed, detail)
+            if status["isolation"]:
+                _record_kuberay_isolation(workspace, status["isolation"])
+                functional.append(_kuberay_isolation(status["isolation"]))
+            # Operator readiness, isolation, scrape health and model GPU execution are separate
+            # capabilities with their own evidence.
+            functional.append(_kuberay_scrape(config, status, deployment))
+            namespace = config["derived"]["kuberay_namespace"]
+            functional.append(
+                _acceptance(
+                    "ray_service_http",
+                    "pending",
+                    f"Owned by the model project: deploy a RayService in {namespace} and call it "
+                    f"from a Pod labeled {config['derived']['ray_serve_access_label']}=true.",
+                )
+            )
+            functional.append(
+                _acceptance(
+                    "ray_gpu_execution",
+                    "pending",
+                    "Owned by the model project: a Ray worker requests "
+                    f"{config['derived']['gpu_resource']} and reports GPU execution."
+                    if config["gpu"]["enabled"]
+                    else "The GPU device plugin is disabled in this environment.",
+                )
             )
         for name in ("network_policy_allowed", "network_policy_denied"):
             functional.append(_acceptance(name, "pending", "No automated runner."))

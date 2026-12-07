@@ -262,13 +262,46 @@ def _prerequisites(summary, args, report):
     summary["target"] = _target(target) or (
         f"host {target.get('hostname')} ({target.get('platform')})" if target else None
     )
+    if report.get("plan_id"):
+        _add(summary, "current", "plan ID", report["plan_id"])
+    for name, version in sorted((report.get("packaged_versions") or {}).items()):
+        _add(summary, "current", f"packaged {name} version", version)
+    kuberay = report.get("kuberay")
+    if kuberay:
+        _add(
+            summary,
+            "current",
+            "KubeRay target namespace for the model project",
+            f"{kuberay['namespace']} ({kuberay['mode']}; Operator {kuberay['operator']}, "
+            f"watches {','.join(kuberay['watch_scope'])})",
+        )
+        isolation = kuberay.get("isolation") or {}
+        _add(
+            summary,
+            "current",
+            "Ray namespace isolation",
+            isolation.get("state", "not-observed")
+            + (": " + "; ".join(isolation["findings"]) if isolation.get("findings") else ""),
+        )
+        if isolation.get("state") == "external-unverified":
+            summary["notes"].append(
+                "The Ray namespace is externally owned and its isolation is unverified; this plan "
+                "does not change it."
+            )
     for name in report.get("reused", []):
         summary["unchanged"].append({"item": name, "detail": "reused as installed"})
+    cluster_scoped = report.get("cluster_scoped_changes") or []
+    requests = report.get("resource_requests") or []
     for change in report.get("changes", []):
         if change["action"] == "install-openssl":
             _add(summary, "add", "OpenSSL package", shlex.join(change["command"]))
-        else:
-            _add(summary, "add", _object(**change["reference"]))
+            continue
+        reference = change["reference"]
+        detail = "cluster-scoped" if reference in cluster_scoped else None
+        for item in requests:
+            if item["reference"] == reference:
+                detail = "requests " + _value(item["requests"])
+        _add(summary, "add", _object(**reference), detail)
     if report.get("managed_memory_mib") is not None:
         _add(summary, "current", "memory requested by managed prerequisites", f"{report['managed_memory_mib']} MiB")
     summary["delete_note"] = NEVER_DELETES

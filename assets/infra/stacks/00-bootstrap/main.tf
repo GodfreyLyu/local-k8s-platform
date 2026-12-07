@@ -115,6 +115,32 @@ resource "kubernetes_network_policy_v1" "kafka_clients" {
   depends_on = [kubernetes_namespace_v1.environment]
 }
 
+# The KubeRay prerequisite owns the Ray namespace; this stage only lets labeled clients leave
+# their default-deny namespaces for Ray Serve HTTP. The Ray namespace admits the same clients.
+resource "kubernetes_network_policy_v1" "ray_serve_clients" {
+  for_each = local.e.kuberay.enabled ? local.client_namespaces : toset([])
+  metadata {
+    name      = "${local.e.environment_id}-ray-serve-client"
+    namespace = each.value
+    labels    = local.e.derived.labels
+  }
+  spec {
+    pod_selector { match_labels = { (local.e.derived.ray_serve_access_label) = "true" } }
+    policy_types = ["Egress"]
+    egress {
+      to {
+        namespace_selector { match_labels = { "kubernetes.io/metadata.name" = local.e.derived.kuberay_namespace } }
+        pod_selector { match_labels = { "ray.io/serve" = "true" } }
+      }
+      ports {
+        port     = tostring(local.e.derived.ray_serve_port)
+        protocol = "TCP"
+      }
+    }
+  }
+  depends_on = [kubernetes_namespace_v1.environment]
+}
+
 output "interfaces" {
   description = "Owned namespaces and the non-privileged application identity."
   value = {

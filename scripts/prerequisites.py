@@ -18,11 +18,14 @@ from io_utils import read_json, run, sha256, write_json
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets" / "prerequisites"
 VERSIONS = read_json(ROOT / "assets" / "infra" / "versions.json")
+# Creation order: namespace isolation exists before any workload starts in the namespace.
 RESOURCES = {
     "Namespace": "namespaces",
+    "NetworkPolicy": "networkpolicies.networking.k8s.io",
     "CustomResourceDefinition": "customresourcedefinitions.apiextensions.k8s.io",
     "ClusterRole": "clusterroles.rbac.authorization.k8s.io",
     "ClusterRoleBinding": "clusterrolebindings.rbac.authorization.k8s.io",
+    "Role": "roles.rbac.authorization.k8s.io",
     "RoleBinding": "rolebindings.rbac.authorization.k8s.io",
     "ServiceAccount": "serviceaccounts",
     "ConfigMap": "configmaps",
@@ -44,7 +47,28 @@ CRDS = {
         "prometheusrules.monitoring.coreos.com",
         "prometheuses.monitoring.coreos.com",
     ],
+    # A model project deploys RayService, which creates RayCluster objects.
+    "kuberay": ["rayservices.ray.io", "rayclusters.ray.io"],
 }
+# Image path and container name that identify each Operator during cluster-wide discovery.
+OPERATOR_IMAGES = {
+    "strimzi": "strimzi/operator",
+    "monitoring": "prometheus-operator",
+    "kuberay": "kuberay/operator",
+}
+OPERATOR_CONTAINERS = {"monitoring": "prometheus-operator", "kuberay": "kuberay-operator"}
+# Reuse accepts the packaged minor release; v1.8 is the first that keeps Ray 2.61 auth working.
+KUBERAY_COMPATIBLE = r"v1\.8\.[0-9]+"
+KUBERAY_OPERATOR_LABELS = {
+    "app.kubernetes.io/name": "kuberay-operator",
+    "app.kubernetes.io/instance": "kuberay-operator",
+}
+KUBERAY_DEPLOYMENT = "kuberay-operator"
+RAY_NODE_LABELS = {"ray.io/is-ray-node": "yes"}
+RAY_HEAD_LABELS = {"ray.io/is-ray-node": "yes", "ray.io/node-type": "head"}
+POD_SECURITY_LABELS = {"pod-security.kubernetes.io/enforce": "restricted"}
+RAY_DASHBOARD_PORT = 8265
+KUBERAY_METRICS_PORT = 8080
 
 
 # Inputs: Kubernetes document. Outputs: resource, name and optional namespace.
@@ -77,6 +101,10 @@ def _matches(live, desired):
 # Inputs: live resource and desired manifest. Outputs: whether the desired fields match.
 # Purpose: compare Deployment env values after API serialization. Dependencies: Kubernetes EnvVar defaults.
 def _matches_document(live, desired):
+    if desired["kind"] == "NetworkPolicy":
+        # A subset match would accept added rules or peers that widen access, so policies compare
+        # exactly after normalizing API defaults.
+        return _policy_spec(live.get("spec", {})) == _policy_spec(desired["spec"])
     if desired["kind"] == "Deployment":
         live, desired = deepcopy(live), deepcopy(desired)
         pod_spec = live.get("spec", {}).get("template", {}).get("spec", {})
@@ -96,6 +124,39 @@ def _matches_document(live, desired):
                         for key, value in group.items():
                             group[key] = _quantity(value)
     return _matches(live, desired)
+
+
+# Inputs: NetworkPolicy spec. Outputs: canonical spec. Purpose: remove only representation
+# differences the API server may introduce: omitted port protocols default to TCP, port numbers may
+# round-trip as strings, and empty selector terms or ipBlock exceptions are equivalent to absence.
+# Any added rule, peer, or port still changes the result. Dependencies: networking.k8s.io/v1.
+def _policy_spec(spec):
+    def canonical(value, key=None):
+        if isinstance(value, dict):
+            result = {
+                name: canonical(item, name)
+                for name, item in value.items()
+                if not (name in {"matchLabels", "matchExpressions", "except"} and not item)
+            }
+            if key == "ports" or "port" in result or "protocol" in result:
+                result.setdefault("protocol", "TCP")
+                if isinstance(result.get("port"), str) and result["port"].isdigit():
+                    result["port"] = int(result["port"])
+            return result
+        if isinstance(value, list):
+            return [canonical(item, key) for item in value]
+        return value
+
+    result = canonical(deepcopy(spec))
+    result.setdefault("podSelector", {})
+    # Kubernetes defaults policyTypes from the rules present; the reviewed specs always set it.
+    result["policyTypes"] = sorted(result.get("policyTypes") or (
+        ["Ingress"] + (["Egress"] if result.get("egress") else [])
+    ))
+    for direction in ("ingress", "egress"):
+        if not result.get(direction):
+            result.pop(direction, None)
+    return result
 
 
 # Inputs: Kubernetes quantity string. Outputs: exact numeric value, or the input if unparseable.
@@ -183,10 +244,18 @@ def _strimzi_operand(item):
     )
 
 
+# Inputs: one container and selected component. Outputs: whether it runs that component's Operator.
+# Purpose: share one identification rule across discovery and checks. Dependencies: OPERATOR_IMAGES.
+def _runs_operator(container, component):
+    name = OPERATOR_CONTAINERS.get(component)
+    return OPERATOR_IMAGES[component] in container.get("image", "") or (
+        name is not None and container.get("name") == name
+    )
+
+
 # Inputs: all Deployment objects and selected component. Outputs: matching operator Deployments.
 # Purpose: detect installations outside the configured namespace before creating a duplicate. Dependencies: image/name conventions.
 def _operators(deployments, component):
-    image = "strimzi/operator" if component == "strimzi" else "prometheus-operator"
     return [
         item
         for item in deployments
@@ -194,7 +263,7 @@ def _operators(deployments, component):
         # image; they belong to a Kafka resource and are not cluster operators.
         if not _strimzi_operand(item)
         and any(
-            image in container.get("image", "") or image == container.get("name")
+            _runs_operator(container, component)
             for container in item.get("spec", {})
             .get("template", {})
             .get("spec", {})
@@ -345,6 +414,11 @@ def _prometheus_ready(config, item):
 # Inputs: resolved config and cluster component. Outputs: verified installation objects.
 # Purpose: share strict dependency checks with ordinary platform inspection. Dependencies: read-only Kubernetes API access.
 def installed(config, component):
+    if component == "kuberay":
+        status, objects = kuberay_status(config)
+        if status["blockers"]:
+            raise RuntimeError("kuberay: " + "; ".join(status["blockers"]))
+        return objects
     deployments = runtime._get(config, "deployments.apps", all_namespaces=True)["items"]
     operator = _operator(_operators(deployments, component), component, config)
     objects = [operator, *_crds(config, component)]
@@ -358,11 +432,753 @@ def installed(config, component):
     return objects
 
 
+# Inputs: resolved config, NetworkPolicy name and spec. Outputs: one owned policy in the Ray namespace.
+# Purpose: keep every Ray isolation rule addressable and ownership-labeled. Dependencies: derived labels.
+def _ray_policy(config, name, spec):
+    return {
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {
+            "name": f"{config['environment_id']}-{name}",
+            "namespace": config["derived"]["kuberay_namespace"],
+            "labels": {
+                **config["derived"]["labels"],
+                "local-k8s-platform/prerequisite": "kuberay",
+            },
+        },
+        "spec": spec,
+    }
+
+
+# Inputs: Kubernetes LabelSelector. Outputs: the same selector with only non-empty terms, or None.
+# Purpose: keep matchLabels and matchExpressions together; an empty selector would select every Pod.
+# Dependencies: Kubernetes LabelSelector semantics.
+def _selector(selector):
+    result = {
+        key: deepcopy(selector[key])
+        for key in ("matchLabels", "matchExpressions")
+        if (selector or {}).get(key)
+    }
+    return result or None
+
+
+# Inputs: resolved config. Outputs: the packaged Operator peer. Purpose: name the Operator this
+# environment installs in the Ray namespace. Dependencies: packaged Deployment selector labels.
+def _managed_peer(config):
+    return {
+        "namespace": config["derived"]["kuberay_namespace"],
+        "selector": {"matchLabels": dict(KUBERAY_OPERATOR_LABELS)},
+    }
+
+
+# Inputs: resolved config and an Operator peer {namespace, selector}, or None for the packaged
+# Operator. Outputs: the Ray namespace and its NetworkPolicies. Purpose: isolate future Ray Pods:
+# they reach each other and DNS only; head Pods accept dashboard and Serve probes from the
+# Operator; Serve Pods accept HTTP from labeled clients. Dependencies: KubeRay v1.8 Pod labels.
+def _ray_namespace(config, operator=None):
+    derived, network = config["derived"], config["network"]
+    namespace = derived["kuberay_namespace"]
+    peer = operator or _managed_peer(config)
+    serve_port = derived["ray_serve_port"]
+    dns = {
+        "to": [
+            {
+                "namespaceSelector": {
+                    "matchLabels": {"kubernetes.io/metadata.name": network["dns_namespace"]}
+                },
+                "podSelector": {"matchLabels": network["dns_labels"]},
+            }
+        ],
+        "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}],
+    }
+    ray_nodes = {"podSelector": {"matchLabels": RAY_NODE_LABELS}}
+    # The namespace and Pod selectors share one peer, so both must match.
+    operator_peer = {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": peer["namespace"]}},
+        "podSelector": deepcopy(peer["selector"]),
+    }
+    # KubeRay v1.8 reads the dashboard and probes the head's Serve port before it labels the head
+    # as a Serve endpoint, so both ports are open to the Operator only.
+    head_ports = [
+        {"port": RAY_DASHBOARD_PORT, "protocol": "TCP"},
+        {"port": serve_port, "protocol": "TCP"},
+    ]
+    clients = [
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": name}},
+            "podSelector": {"matchLabels": {derived["ray_serve_access_label"]: "true"}},
+        }
+        for name in (config["application"]["namespace"], derived["validation_namespace"])
+    ]
+    documents = [
+        {
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": namespace,
+                "labels": {
+                    **derived["labels"],
+                    "local-k8s-platform/prerequisite": "namespace",
+                    # KubeRay copies the Ray container's securityContext to the Pods it injects.
+                    **POD_SECURITY_LABELS,
+                },
+            },
+        },
+        _ray_policy(
+            config, "default-deny", {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}
+        ),
+        _ray_policy(config, "dns", {"podSelector": {}, "policyTypes": ["Egress"], "egress": [dns]}),
+        _ray_policy(
+            config,
+            "ray-nodes",
+            {
+                "podSelector": {"matchLabels": RAY_NODE_LABELS},
+                "policyTypes": ["Ingress", "Egress"],
+                "ingress": [{"from": [ray_nodes]}],
+                "egress": [{"to": [ray_nodes]}],
+            },
+        ),
+        _ray_policy(
+            config,
+            "ray-head-operator",
+            {
+                "podSelector": {"matchLabels": RAY_HEAD_LABELS},
+                "policyTypes": ["Ingress"],
+                "ingress": [{"from": [operator_peer], "ports": head_ports}],
+            },
+        ),
+        _ray_policy(
+            config,
+            "ray-serve-clients",
+            {
+                "podSelector": {"matchLabels": {"ray.io/serve": "true"}},
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {"from": clients, "ports": [{"port": serve_port, "protocol": "TCP"}]}
+                ],
+            },
+        ),
+    ]
+    if peer["namespace"] != namespace:
+        # An Operator in another namespace keeps its owner's egress rules.
+        return documents
+    egress = [
+        {"to": [{"podSelector": {"matchLabels": RAY_HEAD_LABELS}}], "ports": deepcopy(head_ports)}
+    ]
+    # An egress rule with an empty peer list would allow every destination, so it is omitted;
+    # planning blocks until the API server addresses are configured.
+    if network["api_server_cidrs"]:
+        egress.insert(
+            0,
+            {
+                "to": [{"ipBlock": {"cidr": cidr}} for cidr in network["api_server_cidrs"]],
+                "ports": [{"port": 443, "protocol": "TCP"}, {"port": 8443, "protocol": "TCP"}],
+            },
+        )
+    documents.append(
+        _ray_policy(
+            config,
+            "kuberay-operator",
+            {
+                "podSelector": deepcopy(peer["selector"]),
+                "policyTypes": ["Egress"],
+                "egress": egress,
+            },
+        )
+    )
+    if config["monitoring"]["enabled"]:
+        # A separate object, so enabling monitoring later adds a policy instead of changing one.
+        monitoring = config["monitoring"]
+        documents.append(
+            _ray_policy(
+                config,
+                "kuberay-metrics",
+                {
+                    "podSelector": deepcopy(peer["selector"]),
+                    "policyTypes": ["Ingress"],
+                    "ingress": [
+                        {
+                            "from": [
+                                {
+                                    "namespaceSelector": {
+                                        "matchLabels": {
+                                            "kubernetes.io/metadata.name": monitoring["namespace"]
+                                        }
+                                    },
+                                    "podSelector": {"matchLabels": monitoring["pod_labels"]},
+                                }
+                            ],
+                            "ports": [{"port": KUBERAY_METRICS_PORT, "protocol": "TCP"}],
+                        }
+                    ],
+                },
+            )
+        )
+    return documents
+
+
+# Inputs: a KubeRay Operator Deployment. Outputs: its Operator container.
+# Purpose: read flags and image from the right container of a multi-container Pod. Dependencies: _runs_operator.
+def _kuberay_container(item):
+    return next(
+        container
+        for container in item["spec"]["template"]["spec"]["containers"]
+        if _runs_operator(container, "kuberay")
+    )
+
+
+# Inputs: argument list and flag name. Outputs: every value given for that flag, in order.
+# Purpose: read Go flags in all accepted forms: -name, --name, separate or "=" values. Parsing
+# stops at "--" like the Go flag package. Dependencies: none.
+def _go_flag_values(arguments, name):
+    values, index = [], 0
+    pattern = re.compile(rf"--?{re.escape(name)}(?:=(.*))?", re.S)
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--":
+            break
+        match = pattern.fullmatch(argument)
+        if match:
+            if match[1] is None:
+                index += 1
+                values.append(arguments[index] if index < len(arguments) else None)
+            else:
+                values.append(match[1])
+        index += 1
+    return values
+
+
+# Inputs: text with $(VAR) references, the container env and the Pod namespace. Outputs: the value
+# Kubernetes passes to the process, or None when it cannot be established. Purpose: apply the
+# kubelet's argument expansion: $$ escapes, fieldRef metadata.namespace resolves to the Pod
+# namespace, and other sources or undefined names are unknown here. Dependencies: Deployment spec.
+def _expand(text, container, namespace):
+    environment = {}
+    for entry in container.get("env", []):
+        source = entry.get("valueFrom")
+        if source is None:
+            environment[entry["name"]] = _substitute(entry.get("value", ""), environment)
+        else:
+            field = (source.get("fieldRef") or {}).get("fieldPath")
+            environment[entry["name"]] = namespace if field == "metadata.namespace" else None
+    # Names absent from env stay literal in Kubernetes, or come from envFrom ConfigMaps and Secrets
+    # this read-only check does not read; either way the effective value is not established.
+    return _substitute(text, environment)
+
+
+# Inputs: text and known variables (None when unknown). Outputs: expanded text or None.
+# Purpose: one substitution pass with Kubernetes $(VAR) and $$ semantics. Dependencies: none.
+def _substitute(text, environment):
+    if text is None:
+        return None
+    unresolved = []
+
+    def replace(match):
+        if match[0] == "$$":
+            return "$"
+        value = environment.get(match[1])
+        if value is None:
+            unresolved.append(match[1])
+            return match[0]
+        return value
+
+    result = re.sub(r"\$\$|\$\(([A-Za-z_][A-Za-z0-9_]*)\)", replace, text)
+    return None if unresolved else result
+
+
+# Inputs: a KubeRay Operator Deployment. Outputs: (scope, reason): sorted watched namespaces,
+# ["*"] for all, or None with the reason the effective scope cannot be established.
+# Purpose: derive the scope the process actually uses; an empty --watch-namespace watches every
+# namespace, the last occurrence wins, and a --config file can override it. Dependencies: Go flags.
+def _kuberay_scope(item):
+    container = _kuberay_container(item)
+    arguments = list(container.get("command", [])[1:]) + list(container.get("args", []))
+    if _go_flag_values(arguments, "config"):
+        return None, "reads its configuration from --config, which can set the watch scope"
+    values = _go_flag_values(arguments, "watch-namespace")
+    if not values:
+        return ["*"], None
+    value = _expand(values[-1], container, item["metadata"].get("namespace"))
+    if value is None:
+        return None, f"--watch-namespace {values[-1]!r} depends on a value that cannot be resolved"
+    names = sorted({name.strip() for name in value.split(",") if name.strip()})
+    if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", name) for name in names):
+        return None, f"--watch-namespace resolves to {value!r}, which is not a namespace list"
+    return names or ["*"], None
+
+
+# Inputs: none. Outputs: {digest: release} for the packaged Operator image and its platforms.
+# Purpose: recognize digest-qualified references only by known digests. Dependencies: VERSIONS.
+def _kuberay_digests():
+    record = VERSIONS["images"]["kuberay_operator"]
+    version = VERSIONS["prerequisites"]["kuberay"]["version"]
+    digests = [record["reference"].split("@")[1], *record.get("platform_digests", {}).values()]
+    return {digest: version for digest in digests}
+
+
+# Inputs: a KubeRay Operator Deployment. Outputs: release tag such as v1.8.0, or None.
+# Purpose: a digest decides compatibility when present, so an unknown digest never inherits a
+# supported-looking tag; tag-only references use their tag. Dependencies: VERSIONS.
+def _kuberay_version(item):
+    image = _kuberay_container(item).get("image", "")
+    if "@" in image:
+        return _kuberay_digests().get(image.rsplit("@", 1)[1])
+    match = re.search(r"kuberay/operator:(v[0-9]+\.[0-9]+\.[0-9]+)$", image)
+    return match[1] if match else None
+
+
+# Inputs: a live object. Outputs: "namespace/name" or "name". Purpose: name objects in blockers.
+# Dependencies: Kubernetes metadata.
+def _label(item):
+    metadata = item["metadata"]
+    return "/".join(part for part in (metadata.get("namespace"), metadata["name"]) if part)
+
+
+# Inputs: resolved config and all Deployments. Outputs: (covering Operators, other Operators).
+# Purpose: find every KubeRay Operator and which ones watch the Ray namespace; an unknown scope is
+# ambiguous and blocks before reuse or installation is chosen. Dependencies: _kuberay_scope.
+def _kuberay_operators(config, deployments):
+    namespace = config["derived"]["kuberay_namespace"]
+    covering, others = [], []
+    for item in _operators(deployments, "kuberay"):
+        scope, reason = _kuberay_scope(item)
+        if scope is None:
+            raise RuntimeError(
+                f"kuberay: Operator {_label(item)} {reason}; its watch scope cannot be "
+                "established, so it might already reconcile the Ray namespace. No Operator will "
+                "be reused or installed."
+            )
+        (covering if "*" in scope or namespace in scope else others).append(item)
+    if len(covering) > 1:
+        raise RuntimeError(
+            f"kuberay: overlapping Operators watch namespace {namespace}: "
+            f"{', '.join(_label(item) for item in covering)}. Two controllers would reconcile the "
+            "same RayService; resolve the overlap with their owners before planning."
+        )
+    return covering, others
+
+
+# Inputs: resolved config and a covering, environment-labeled Operator. Outputs: none, or a blocker.
+# Purpose: an owned label does not make an unexpected Deployment the packaged Operator; treating it
+# as managed would install a second controller. Dependencies: packaged Deployment identity.
+def _require_managed_identity(config, operator):
+    expected = f"{config['derived']['kuberay_namespace']}/{KUBERAY_DEPLOYMENT}"
+    if _label(operator) != expected:
+        raise RuntimeError(
+            f"kuberay: Deployment {_label(operator)} carries this environment's ownership labels "
+            f"and watches the Ray namespace, but the packaged Operator is {expected}. Treat it as "
+            "drift; no second controller will be created."
+        )
+
+
+# Inputs: CRD object or None. Outputs: missing, not-established, not-served or served.
+# Purpose: tell an available Operator apart from missing or unserved Ray APIs. Dependencies: CRD status.
+def _api_state(item):
+    if not item:
+        return "missing"
+    if not runtime._condition(item, "Established"):
+        return "not-established"
+    served = any(
+        version["name"] == "v1" and version.get("served") is True
+        for version in item.get("spec", {}).get("versions", [])
+    )
+    return "served" if served else "not-served"
+
+
+# Inputs: CRD spec. Outputs: the API contract that sharing depends on. Purpose: compare shared CRDs
+# exactly: identity, versions and full validation schemas (including x-kubernetes-validations).
+# Fields the API server defaults, such as conversion strategy None or deprecated=false, are outside
+# this contract, and the server does not rewrite stored schemas. Dependencies: apiextensions v1.
+def _crd_contract(spec):
+    return {
+        "group": spec.get("group"),
+        "scope": spec.get("scope"),
+        "names": {key: spec.get("names", {}).get(key) for key in ("kind", "plural")},
+        "versions": {
+            version["name"]: {
+                "served": version.get("served"),
+                "storage": version.get("storage"),
+                "schema": version.get("schema"),
+                "subresources": version.get("subresources") or {},
+            }
+            for version in spec.get("versions", [])
+        },
+    }
+
+
+# Inputs: NetworkPolicy. Outputs: whether it denies all ingress and egress for every Pod.
+# Purpose: recognize a namespace-wide default deny in an external namespace. Dependencies: v1 semantics.
+def _denies_all(item):
+    spec = item.get("spec", {})
+    return (
+        _selector(spec.get("podSelector")) is None
+        and {"Ingress", "Egress"} <= set(spec.get("policyTypes", []))
+        and not spec.get("ingress")
+        and not spec.get("egress")
+    )
+
+
+# Inputs: NetworkPolicy. Outputs: whether any rule admits every peer on every port.
+# Purpose: an empty rule overrides a default deny for the Pods it selects. Dependencies: v1 semantics.
+def _allows_all(item):
+    spec = item.get("spec", {})
+    return any(
+        not rule.get("from" if direction == "ingress" else "to") and not rule.get("ports")
+        for direction in ("ingress", "egress")
+        for rule in spec.get(direction) or []
+    )
+
+
+# Inputs: resolved config, live Ray namespace or None, and the Operator peer the policies admit.
+# Outputs: {namespace, state, findings}. Purpose: read-only isolation evidence shared by planning,
+# inspect, verify and the interface contract. Owned namespaces must match the reviewed policies and
+# Pod Security label exactly; external ones are checked, never changed. Dependencies: kubectl GET.
+def _ray_isolation(config, live_namespace, peer=None):
+    namespace = config["derived"]["kuberay_namespace"]
+    if live_namespace is None:
+        return {"namespace": namespace, "state": "missing", "findings": ["namespace is absent"]}
+    labels = live_namespace["metadata"].get("labels", {})
+    policies = runtime._get(config, RESOURCES["NetworkPolicy"], namespace=namespace)["items"]
+    findings = [
+        f"Pod Security label {key} is {labels.get(key)!r}, expected {value!r}"
+        for key, value in POD_SECURITY_LABELS.items()
+        if labels.get(key) != value
+    ]
+    if _owned(live_namespace, config):
+        expected = {
+            item["metadata"]["name"]: item
+            for item in _ray_namespace(config, peer)
+            if item["kind"] == "NetworkPolicy"
+        }
+        live = {item["metadata"]["name"]: item for item in policies}
+        missing = sorted(set(expected) - set(live))
+        findings += [
+            f"NetworkPolicy {name} differs from the reviewed isolation"
+            for name in sorted(set(expected) & set(live))
+            if not _owned(live[name], config) or not _matches_document(live[name], expected[name])
+        ]
+        findings += [
+            f"NetworkPolicy {name} is not part of the reviewed isolation"
+            for name in sorted(set(live) - set(expected))
+        ]
+        state = "drift" if findings else "incomplete" if missing else "managed"
+        findings += [f"NetworkPolicy {name} is missing" for name in missing]
+        return {"namespace": namespace, "state": state, "findings": findings}
+    if not any(_denies_all(item) for item in policies):
+        findings.append("no NetworkPolicy denies all ingress and egress for every Pod")
+    findings += [
+        f"NetworkPolicy {item['metadata']['name']} has a rule that admits every peer and port"
+        for item in policies
+        if _allows_all(item)
+    ]
+    return {
+        "namespace": namespace,
+        "state": "external-unverified" if findings else "external-verified",
+        "findings": findings,
+        "note": "Externally owned; this environment never changes it.",
+    }
+
+
+# Inputs: covering Operator Deployment. Outputs: the peer {namespace, selector} its Pods match.
+# Purpose: keep the full LabelSelector, including expression-only selectors. Dependencies: spec.selector.
+def _operator_peer(operator):
+    selector = _selector(operator["spec"].get("selector"))
+    if selector is None:
+        raise RuntimeError(
+            f"kuberay: Operator {_label(operator)} has an empty selector, which would admit every "
+            "Pod in its namespace to the Ray head."
+        )
+    return {"namespace": operator["metadata"]["namespace"], "selector": selector}
+
+
+# Inputs: resolved config. Outputs: (status report, verified objects). Purpose: read-only KubeRay
+# readiness for inspect, verify and post-install checks: target namespace and its isolation, Operator
+# identity, rollout and version, effective watch scope, and served RayService/RayCluster APIs.
+# Dependencies: kubectl GET.
+def kuberay_status(config):
+    namespace = config["derived"]["kuberay_namespace"]
+    report = {
+        "target_namespace": namespace,
+        "namespace": "missing",
+        "operator": None,
+        "watch_scope": None,
+        "apis": {},
+        "isolation": None,
+        "blockers": [],
+    }
+    objects = []
+    live = runtime._get(config, "namespaces", namespace)
+    if live is None:
+        report["blockers"].append(f"namespace {namespace} does not exist")
+    else:
+        report["namespace"] = "owned" if _owned(live, config) else "external"
+        objects.append(live)
+    deployments = runtime._get(config, "deployments.apps", all_namespaces=True)["items"]
+    peer = None
+    try:
+        covering, _ = _kuberay_operators(config, deployments)
+    except RuntimeError as error:
+        report["blockers"].append(str(error).removeprefix("kuberay: "))
+        covering = []
+    else:
+        if not covering:
+            report["blockers"].append(f"no KubeRay Operator watches namespace {namespace}")
+    if len(covering) == 1:
+        operator = covering[0]
+        version = _kuberay_version(operator)
+        ready = controller_ready(operator)
+        managed = _owned(operator, config)
+        report["operator"] = {
+            "object": _label(operator),
+            "managed": managed,
+            "version": version,
+            "rollout": "available" if ready else "not-ready",
+        }
+        report["watch_scope"] = _kuberay_scope(operator)[0]
+        if managed:
+            try:
+                _require_managed_identity(config, operator)
+            except RuntimeError as error:
+                report["blockers"].append(str(error).removeprefix("kuberay: "))
+        else:
+            try:
+                peer = _operator_peer(operator)
+            except RuntimeError as error:
+                report["blockers"].append(str(error).removeprefix("kuberay: "))
+        if not (version and re.fullmatch(KUBERAY_COMPATIBLE, version)):
+            report["blockers"].append(f"Operator {_label(operator)} is not a known KubeRay v1.8.x")
+        if not ready:
+            report["blockers"].append(f"Operator {_label(operator)} rollout is not available")
+        objects.append(operator)
+    report["isolation"] = _ray_isolation(config, live, peer)
+    if report["isolation"]["state"] in {"drift", "incomplete"}:
+        report["blockers"].append(
+            f"Ray namespace isolation is {report['isolation']['state']}: "
+            + "; ".join(report["isolation"]["findings"])
+        )
+    for name in CRDS["kuberay"]:
+        item = runtime._get(config, RESOURCES["CustomResourceDefinition"], name)
+        report["apis"][name] = _api_state(item)
+        if report["apis"][name] != "served":
+            report["blockers"].append(f"API {name} is {report['apis'][name]}")
+        else:
+            objects.append(item)
+    return report, objects
+
+
+# Inputs: resolved config. Outputs: whether planning or inspection must check the packaged image.
+# Purpose: a reused external Operator runs its own build, so the packaged image index is relevant
+# only when this environment installs or resumes its Operator. Dependencies: Operator discovery.
+def packaged_kuberay_image(config):
+    deployments = runtime._get(config, "deployments.apps", all_namespaces=True)["items"]
+    try:
+        covering, _ = _kuberay_operators(config, deployments)
+    except RuntimeError:
+        return True
+    return not covering or _owned(covering[0], config)
+
+
+# Inputs: resolved config and a covering Operator. Outputs: [{pod, address}] of its metrics endpoints.
+# Purpose: tie scrape evidence to the Deployment's own Running Pods (through its ReplicaSets) and the
+# Operator container's metrics port. Dependencies: kubectl GET of ReplicaSets and Pods.
+def kuberay_metrics_endpoints(config, operator):
+    namespace = operator["metadata"]["namespace"]
+    container = _kuberay_container(operator)
+    ports = container.get("ports", [])
+    port = next((item["containerPort"] for item in ports if item.get("name") == "http"), None)
+    port = port or next(
+        (item["containerPort"] for item in ports if item.get("containerPort") == KUBERAY_METRICS_PORT),
+        None,
+    )
+    uid = operator["metadata"].get("uid")
+    if not port or not uid:
+        return []
+    replicasets = {
+        item["metadata"]["uid"]
+        for item in runtime._get(config, "replicasets.apps", namespace=namespace)["items"]
+        if any(
+            owner.get("uid") == uid and owner.get("controller") is True
+            for owner in item["metadata"].get("ownerReferences") or []
+        )
+    }
+    return [
+        {"pod": pod["metadata"]["name"], "address": f"{pod['status']['podIP']}:{port}"}
+        for pod in runtime._get(config, "pods", namespace=namespace)["items"]
+        if pod.get("status", {}).get("phase") == "Running"
+        and pod.get("status", {}).get("podIP")
+        and any(
+            owner.get("uid") in replicasets and owner.get("controller") is True
+            for owner in pod["metadata"].get("ownerReferences") or []
+        )
+    ]
+
+
+# Inputs: resolved config. Outputs: none, or a blocker naming the missing API server addresses.
+# Purpose: the Operator egress policy allows only configured /32 peers. Dependencies: runtime._api_peers.
+def _require_api_egress(config):
+    missing = sorted(runtime._api_peers(config) - set(config["network"]["api_server_cidrs"]))
+    if missing:
+        raise RuntimeError(
+            "kuberay: the Operator egress policy needs network.api_server_cidrs to include "
+            f"{', '.join(missing)}; add them to the configuration and prepare a fresh plan."
+        )
+
+
+# Inputs: resolved config and a reused Operator inside the Ray namespace. Outputs: none, or a blocker.
+# Purpose: this environment's default deny would also select that Operator. Continue only when a
+# scoped egress rule can preserve everything it needs: the API server and Ray heads in this one
+# namespace, with no webhook server that the API server must reach. Dependencies: Deployment spec.
+def _require_operator_connectivity(config, operator):
+    namespace = config["derived"]["kuberay_namespace"]
+    scope = _kuberay_scope(operator)[0]
+    container = _kuberay_container(operator)
+    webhooks = any(
+        entry.get("name") == "ENABLE_WEBHOOKS" and str(entry.get("value", "")).lower() == "true"
+        for entry in container.get("env", [])
+    ) or any(item.get("name") == "webhook-server" for item in container.get("ports", []))
+    if scope != [namespace] or webhooks:
+        reason = (
+            "serves admission webhooks the API server must reach"
+            if webhooks
+            else f"watches {', '.join(scope)}, beyond the Ray namespace"
+        )
+        raise RuntimeError(
+            f"kuberay: reused Operator {_label(operator)} runs inside {namespace} and {reason}. "
+            "The planned namespace default deny would cut that access, and a scoped rule cannot "
+            "establish it. Nothing was written; move the Operator or its isolation to its owner."
+        )
+    _require_api_egress(config)
+
+
+# Inputs: resolved config, all Deployments and snapshot. Outputs: none. Purpose: reuse one
+# compatible Operator that watches the Ray namespace, or install or resume this environment's own
+# Operator; block ambiguous, overlapping, incompatible, foreign and drifted installations before any
+# write. Dependencies: live inventory.
+def _kuberay_plan(config, deployments, snapshot):
+    namespace = config["derived"]["kuberay_namespace"]
+    live_namespace = runtime._get(config, "namespaces", namespace)
+    foreign_namespace = live_namespace is not None and not _owned(live_namespace, config)
+    covering, others = _kuberay_operators(config, deployments)
+    operator = covering[0] if covering else None
+    peer = None
+    if operator is not None and not _owned(operator, config):
+        version = _kuberay_version(operator)
+        if not (version and re.fullmatch(KUBERAY_COMPATIBLE, version)):
+            raise RuntimeError(
+                f"kuberay: existing Operator {_label(operator)} runs "
+                f"{version or 'an unrecognized image or unknown digest'} and watches namespace "
+                f"{namespace}; reuse requires a known KubeRay v1.8.x build. No second Operator "
+                "will be installed."
+            )
+        if not controller_ready(operator):
+            raise RuntimeError(f"kuberay: existing Operator {_label(operator)} is not ready.")
+        reused = [operator, *_crds(config, "kuberay")]
+        for item in reused:
+            snapshot["observations"][json.dumps(_reference(item), sort_keys=True)] = _observation(
+                item
+            )
+        snapshot["reused"].append("kuberay-operator")
+        snapshot["waits"].extend(_reference(item) for item in reused)
+        created = 0
+        if foreign_namespace:
+            # The external owner keeps the namespace and its isolation; it is only read.
+            snapshot["observations"][
+                json.dumps(_reference(live_namespace), sort_keys=True)
+            ] = _observation(live_namespace)
+            snapshot["reused"].append("kuberay-namespace")
+        else:
+            peer = _operator_peer(operator)
+            if peer["namespace"] == namespace:
+                _require_operator_connectivity(config, operator)
+            isolation = _ray_isolation(config, live_namespace, peer)
+            if isolation["state"] == "drift":
+                raise RuntimeError(
+                    "kuberay: Ray namespace isolation drifted: " + "; ".join(isolation["findings"])
+                )
+            before = len(snapshot["changes"])
+            _plan_documents(config, _ray_namespace(config, peer), snapshot)
+            created = len(snapshot["changes"]) - before
+        mode = "reuse"
+    else:
+        if operator is not None:
+            _require_managed_identity(config, operator)
+        if foreign_namespace:
+            raise RuntimeError(
+                f"kuberay: namespace {namespace} exists without this environment's ownership "
+                "labels and no compatible Operator watches it. Choose an unused kuberay.namespace; "
+                "nothing was adopted."
+            )
+        isolation = _ray_isolation(config, live_namespace)
+        if isolation["state"] == "drift":
+            raise RuntimeError(
+                "kuberay: Ray namespace isolation drifted: " + "; ".join(isolation["findings"])
+            )
+        documents = _documents(config, "kuberay")
+        for document in [item for item in documents if item["kind"] == "CustomResourceDefinition"]:
+            live = runtime._get(config, RESOURCES["CustomResourceDefinition"], document["metadata"]["name"])
+            if live is None or _owned(live, config):
+                continue
+            name = document["metadata"]["name"]
+            if not others:
+                raise RuntimeError(
+                    f"kuberay: CRD {name} exists without a KubeRay Operator or this environment's "
+                    "ownership labels. This is a foreign partial installation; complete or remove "
+                    "it through its owner. Nothing was adopted."
+                )
+            # Operators with disjoint watch scopes share cluster-scoped CRDs of the same release.
+            if _api_state(live) != "served" or _crd_contract(live.get("spec", {})) != _crd_contract(
+                document["spec"]
+            ):
+                raise RuntimeError(
+                    f"kuberay: CRD {name} is shared with Operator {_label(others[0])} but its "
+                    "schema differs from the packaged v1.8.0 schema; this Operator cannot share it."
+                )
+            snapshot["observations"][json.dumps(_reference(live), sort_keys=True)] = _observation(
+                live
+            )
+            snapshot["waits"].append(_reference(live))
+            documents.remove(document)
+            if "kuberay-crds" not in snapshot["reused"]:
+                snapshot["reused"].append("kuberay-crds")
+        _require_api_egress(config)
+        before = len(snapshot["changes"])
+        _plan_documents(config, documents, snapshot)
+        snapshot["waits"].extend(
+            _reference(item)
+            for item in documents
+            if item["kind"] in {"CustomResourceDefinition", "Deployment"}
+        )
+        created = len(snapshot["changes"]) - before
+        mode = "install" if created == len(documents) else "resume" if created else "installed"
+    snapshot["kuberay"] = {
+        "namespace": namespace,
+        "mode": mode,
+        "operator": _label(operator) if operator else f"{namespace}/{KUBERAY_DEPLOYMENT}",
+        "watch_scope": _kuberay_scope(operator)[0] if operator else [namespace],
+        "apis": CRDS["kuberay"],
+        # Observed evidence for an external namespace; otherwise the reviewed isolation this plan
+        # completes ("planned") or that already matches ("managed").
+        "isolation": (
+            _ray_isolation(config, live_namespace)
+            if foreign_namespace
+            else {
+                "namespace": namespace,
+                "state": "planned" if created else "managed",
+                "findings": [],
+            }
+        ),
+    }
+
+
 # Inputs: resolved config and asset name. Outputs: namespaced, ownership-labeled resource documents.
 # Purpose: render fixed assets without introducing a template engine or runtime YAML dependency. Dependencies: packaged JSON.
 def _documents(config, name):
-    component = "strimzi" if name == "strimzi" else "monitoring"
-    namespace = config["kafka" if component == "strimzi" else "monitoring"]["namespace"]
+    component = name if name in {"strimzi", "kuberay"} else "monitoring"
+    namespace = {
+        "strimzi": config["kafka"]["namespace"],
+        "kuberay": config["derived"]["kuberay_namespace"],
+        "monitoring": config["monitoring"]["namespace"],
+    }[component]
     path = ASSETS / f"{name}.json"
     if sha256(path) != VERSIONS["prerequisites"][name]["sha256"]:
         raise RuntimeError(f"Packaged prerequisite asset checksum mismatch: {name}.")
@@ -374,7 +1190,13 @@ def _documents(config, name):
     }.items():
         text = text.replace(token, value)
     documents = json.loads(text)["items"]
-    documents.insert(0, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace}})
+    if component == "kuberay":
+        # The Ray namespace and its isolation belong to the same owned installation.
+        documents = _ray_namespace(config) + documents
+    else:
+        documents.insert(
+            0, {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": namespace}}
+        )
     for document in documents:
         metadata = document["metadata"]
         metadata.setdefault("labels", {}).update(config["derived"]["labels"])
@@ -526,8 +1348,19 @@ def _plan_documents(config, documents, snapshot):
             else (runtime._get(config, **reference) if ns_present and api_present else None)
         )
         if live:
-            if document["kind"] != "Namespace" and (
-                not _owned(live, config) or not _matches_document(live, document)
+            # Namespaces may be shared, but one this plan secures must keep its Pod Security level.
+            secured = {
+                key: value
+                for key, value in document["metadata"].get("labels", {}).items()
+                if key.startswith("pod-security.kubernetes.io/")
+            }
+            if (
+                document["kind"] == "Namespace"
+                and secured
+                and not _matches(live["metadata"].get("labels", {}), secured)
+            ) or (
+                document["kind"] != "Namespace"
+                and (not _owned(live, config) or not _matches_document(live, document))
             ):
                 raise RuntimeError(
                     f"Prerequisite collision or drift: {reference['resource']}/{reference['name']}; no resources were adopted or replaced."
@@ -549,6 +1382,9 @@ def _plan_documents(config, documents, snapshot):
 # Inputs: resolved config, component, Deployments and snapshot. Outputs: none.
 # Purpose: reuse external Operators, resume owned resources, and plan a missing Prometheus instance. Dependencies: official assets and live inventory.
 def _cluster_plan(config, component, deployments, snapshot):
+    if component == "kuberay":
+        _kuberay_plan(config, deployments, snapshot)
+        return
     candidates = _operators(deployments, component)
     operator = _operator(candidates, component, config, ready=False) if candidates else None
     if operator is not None and not _owned(operator, config):
@@ -622,7 +1458,7 @@ def _managed_memory(config, deployments):
         for item in deployments
         if _owned(item, config)
         and item["metadata"].get("labels", {}).get("local-k8s-platform/prerequisite")
-        in {"strimzi", "monitoring"}
+        in {"strimzi", "monitoring", "kuberay"}
     )
     crd = runtime._get(
         config, RESOURCES["CustomResourceDefinition"], "prometheuses.monitoring.coreos.com"
@@ -656,6 +1492,17 @@ def _memory(document):
     return 0
 
 
+# Inputs: Deployment or Prometheus document. Outputs: CPU and memory requests per container.
+# Purpose: show reviewers the exact requests a plan adds. Dependencies: packaged manifests.
+def _requests(document):
+    if document["kind"] == "Prometheus":
+        return {"prometheus": document["spec"]["resources"].get("requests", {})}
+    return {
+        container["name"]: container.get("resources", {}).get("requests", {})
+        for container in document["spec"]["template"]["spec"]["containers"]
+    }
+
+
 # Inputs: resolved config, private workspace and selected component. Outputs: deterministic changes and live bindings.
 # Purpose: build a concrete install plan without requiring the missing dependencies. Dependencies: local tools and foundational inspection.
 def _snapshot(config, workspace, component):
@@ -678,6 +1525,7 @@ def _snapshot(config, workspace, component):
                 ("openssl", config["postgres"]["enabled"]),
                 ("strimzi", config["kafka"]["enabled"]),
                 ("monitoring", config["monitoring"]["enabled"]),
+                ("kuberay", config["kuberay"]["enabled"]),
             )
             if enabled
         ]
@@ -731,11 +1579,15 @@ def _snapshot(config, workspace, component):
             raise RuntimeError(
                 f"Prerequisites and data services request {required}Mi; increase budget.max_memory_requests_mib before planning."
             )
+        # The packaged KubeRay image runs only when this plan installs or resumes its Operator;
+        # without a KubeRay plan, inspection decides from the live Operator.
+        kuberay = snapshot.get("kuberay")
         inventory = runtime.inspect(
             config,
             workspace,
             check_dependencies=False,
             workloads=forecasts,
+            packaged_kuberay=None if kuberay is None else kuberay["mode"] != "reuse",
         )
         if inventory["status"] != "pass":
             raise RuntimeError(
@@ -837,7 +1689,9 @@ def _execute(config, workspace, review):
                 record["openssl"] = tool
             else:
                 document, reference = change["document"], change["reference"]
-                if document["kind"] not in {"Namespace", "CustomResourceDefinition"} and not waited:
+                # Built-in namespace isolation precedes the CRDs; later objects may need their APIs.
+                independent = {"Namespace", "NetworkPolicy", "CustomResourceDefinition"}
+                if document["kind"] not in independent and not waited:
                     _wait(config, crds)
                     waited = True
                 if (
@@ -878,6 +1732,10 @@ def _execute(config, workspace, review):
         )
         for component in snapshot["components"]:
             installed(config, component)
+        if "kuberay" in snapshot["components"]:
+            # Record the isolation observed after installation for the interface contract.
+            record["kuberay_isolation"] = kuberay_status(config)[0]["isolation"]
+            runtime._record_kuberay_isolation(workspace, record["kuberay_isolation"])
         record["status"] = "installed"
     except (RuntimeError, ValueError, OSError, KeyError):
         record["status"] = (
@@ -907,6 +1765,8 @@ def prerequisites(config, workspace, component="all", plan_id=None, execute=Fals
         }
         review["plan_id"] = runtime._digest(review)
         write_json(directory / f"{review['plan_id']}.json", review)
+        if review["snapshot"].get("kuberay"):
+            runtime._record_kuberay_isolation(workspace, review["snapshot"]["kuberay"]["isolation"])
     else:
         review = read_json(directory / f"{plan_id}.json")
         recorded = review.pop("plan_id")
@@ -942,6 +1802,18 @@ def prerequisites(config, workspace, component="all", plan_id=None, execute=Fals
             for change in review["snapshot"]["changes"]
         ],
         "managed_memory_mib": review["snapshot"]["managed_memory_mib"],
+        # Cluster-scoped creations affect every namespace and need explicit review.
+        "cluster_scoped_changes": [
+            change["reference"]
+            for change in review["snapshot"]["changes"]
+            if change["action"] == "create" and change["reference"]["namespace"] is None
+        ],
+        "resource_requests": [
+            {"reference": change["reference"], "requests": _requests(change["document"])}
+            for change in review["snapshot"]["changes"]
+            if change.get("document", {}).get("kind") in {"Deployment", "Prometheus"}
+        ],
+        "kuberay": review["snapshot"].get("kuberay"),
         "packaged_versions": {
             name: VERSIONS["prerequisites"][name]["version"]
             for name in (

@@ -20,11 +20,14 @@ variable "environment" {
       service_account = string
     })
     derived = object({
-      namespace            = string
-      validation_namespace = string
-      postgres_name        = string
-      kafka_name           = string
-      labels               = map(string)
+      namespace              = string
+      validation_namespace   = string
+      postgres_name          = string
+      kafka_name             = string
+      labels                 = map(string)
+      kuberay_namespace      = string
+      ray_serve_access_label = string
+      ray_serve_port         = number
     })
     network = object({
       dns_namespace = string
@@ -36,6 +39,9 @@ variable "environment" {
     kafka = object({
       enabled   = bool
       namespace = string
+    })
+    kuberay = object({
+      enabled = bool
     })
   })
 }

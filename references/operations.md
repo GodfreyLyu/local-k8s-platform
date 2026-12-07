@@ -22,7 +22,7 @@ Every `platform.py` action loads the configuration and locks the workspace. It r
 | `delete ... --profile NAME --plan-id ID --execute` | Keep, archive, or purge the workspace files as reviewed, after native removal is confirmed. | `minikube delete` for the reviewed, confirmed profile. |
 | `prerequisites` | Save a review and plan ID for selected dependencies. | Read inventory and create permissions. No writes. |
 | `prerequisites --plan-id ID` | Preview a saved dependency plan. | None. |
-| `prerequisites --plan-id ID --execute` | Install reviewed local packages and record partial results. | Create missing reviewed namespaces, CRDs, RBAC, and workloads. |
+| `prerequisites --plan-id ID --execute` | Install reviewed local packages and record partial results. | Create missing reviewed namespaces, NetworkPolicies, CRDs, RBAC, and workloads. |
 | `inspect` | Save structured inventory and blockers. | Read-only API requests. |
 | `plan --stage NAME` | Initialize/check one stage; save plan and review manifest. | Read current objects; no apply. |
 | `apply --stage NAME --plan-id ID` | Check a saved plan and show execution preview. | No mutation without `--execute`. |
@@ -61,7 +61,7 @@ Use this only with `cluster.mode=create`. The configuration names the new profil
 1. Run `cluster`. It records the Minikube executable and version, the host platform, and collisions with the planned profile, machines, and kubeconfig entries.
 2. Review the exact `minikube start` command: profile, driver, node count, CPUs, memory, disk, Kubernetes version, container runtime, `--cni=calico`, and CSI addons when `storage.mode=csi`. `KUBECONFIG` is set to the configured file. `--keep-context=true` leaves the current context unchanged.
 3. After authorization of that plan, run `cluster --plan-id ID --execute`. Execution checks again that nothing changed since review, consumes the plan, and starts the cluster once, with a 30-minute timeout.
-4. Copy the reviewed `suggested_api_server_cidrs` from `reports/cluster.json` into `network.api_server_cidrs` when Kafka is enabled. Then continue with `prerequisites` and `inspect`.
+4. Copy the reviewed `suggested_api_server_cidrs` from `reports/cluster.json` into `network.api_server_cidrs` when Kafka or KubeRay is enabled. Then continue with `prerequisites` and `inspect`.
 
 After a successful start, the CLI records the API endpoint and the `kube-system` namespace UID in `cluster-binding.json` before marking `reports/cluster.json` as `created`. Later cluster operations require the target to match the creation identity and the workspace binding. A legacy creation report with a complete identity can establish a missing binding after the live identity matches it. Offline actions still work.
 
@@ -420,6 +420,7 @@ A failed functional check sets `status` to `fail`. Pending items alone keep the 
 | PostgreSQL | The data PVC is `Bound`. |
 | Kafka | Every configured KafkaTopic (`Ready`, matching `topicName`), both KafkaUsers, the node pool, and each node's data PVC. |
 | Monitoring | One PodMonitor per enabled data service and the `PrometheusRule` with the exact alert set, each owned and carrying the `release` label. |
+| KubeRay | `kuberay_namespace` (exists, owned or external; owned isolation not drifted or incomplete), `kuberay_operator` (one known v1.8.x Operator with the expected identity and an available rollout), `kuberay_watch_scope` (covers the Ray namespace), and `kuberay_api:<crd>` for `rayservices.ray.io` and `rayclusters.ray.io` (`served`, `missing`, `not-established`, or `not-served`). |
 
 Each object reports its own state: `ready`, `missing`, `not-ready`, `not-bound`, `not-owned`, `not-selected`, `mismatch`, `access-denied`, or `read-failed`. One failed read no longer hides the other results. With PostgreSQL and Kafka both enabled, each needs its own PodMonitor.
 
@@ -438,6 +439,10 @@ Each object reports its own state: `ready`, `missing`, `not-ready`, `not-bound`,
 | `network_policy_allowed`, `network_policy_denied` | Allowed traffic succeeds, and unlabeled or wrong-namespace clients are refused, including DNS. Acceptance Pods use the allowed path only, so they do not close these items. | Pending; no runner. |
 | `postgres_backup_restore` | An isolated restore matched row counts and the fixture for a backup from the current cluster and data volume. | `backup` and `restore` |
 | `gpu_workload` | Vulkan and inference workloads. | Pending; no runner. |
+| `kuberay_operator_scrape` | Every active Prometheus target at a Running Operator Pod's IP and the Operator container's metrics port is up. Pending when monitoring is off, Prometheus is unreadable, the Operator Pods or port cannot be identified, or no target matches. | `verify`, through the API server pod proxy |
+| `kuberay_namespace_isolation` | The Ray namespace matches the reviewed Pod Security label and NetworkPolicies (`managed`), or an external namespace enforces `restricted` with a default deny and no allow-all rule (`external-verified`). Pending for `external-unverified`; fails on owned drift. | `verify`, read-only |
+| `ray_service_http` | A model-project RayService answers an HTTP prediction from a labeled client. | Pending; owned by the model project. |
+| `ray_gpu_execution` | A Ray worker requesting `devic.es/dri` runs the model on the GPU. | Pending; owned by the model project. |
 
 When a Prometheus read fails, for example because `pods/proxy` access is denied or a NetworkPolicy blocks the API server, the affected items stay `pending` with that reason. For a sharded instance, all three items stay `pending` until evidence can be collected across every shard.
 

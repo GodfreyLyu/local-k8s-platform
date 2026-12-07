@@ -138,6 +138,28 @@ def profiles(report_dir):
             },
         )
         yield name, directory, load_config(source)
+    # KubeRay profiles: KubeRay-only, and KubeRay alongside every other component. KubeRay adds
+    # only the bootstrap client egress rule; its Operator is a prerequisite outside Terraform.
+    for name, others in (
+        ("kuberay-only", False),
+        ("kuberay-with-gpu-both-monitoring-on-storage-csi", True),
+    ):
+        directory = private_dir(report_dir / "profiles" / name)
+        source = directory / "input.json"
+        write_json(
+            source,
+            {
+                "environment_id": "validation",
+                "cluster": {"kubeconfig": str(report_dir / "offline.kubeconfig")},
+                "postgres": {"enabled": others},
+                "kafka": {"enabled": others},
+                "monitoring": {"enabled": others},
+                "storage": {"mode": "csi", "nodes": ["offline-node"]} if others else {},
+                "gpu": {"enabled": True, "nodes": ["offline-node"]} if others else {},
+                "kuberay": {"enabled": True},
+            },
+        )
+        yield name, directory, load_config(source)
 
 
 # Inputs: report directory and optional provider mirror. Outputs: persisted validation summary.
@@ -165,8 +187,8 @@ def validate(report_dir, plugin_dir=None):
     report = {
         "status": "running",
         "provider": {"source": provider["source"], "version": provider["version"]},
-        "profiles_planned": 20,
-        "cases_planned": 71,
+        "profiles_planned": 22,
+        "cases_planned": 78,
         "cases": [],
         "validation_scope": "Static Terraform/provider schema; live CRD and runtime acceptance are not checked",
     }
